@@ -564,6 +564,10 @@ func TestStartPoolRetriesExitCheck(t *testing.T) {
 			w.WriteHeader(502)
 			return
 		}
+		if n == 1 { // the baseline: the user's real connection and ISP
+			fmt.Fprint(w, `{"ip":"203.0.113.7","organization":"Home ISP","mullvad_exit_ip":false}`)
+			return
+		}
 		fmt.Fprintf(w, `{"ip":"185.132.133.%d","organization":"WorldStream B.V.","mullvad_exit_ip":false}`, 100+n)
 	}))
 	t.Cleanup(srv.Close)
