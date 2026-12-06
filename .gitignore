@@ -1,0 +1,13 @@
+# Build output
+/dist/
+/georotate
+*.exe
+
+# WireGuard configs contain private keys; only fake test fixtures are tracked
+*.conf
+!testdata/*.conf
+
+# Local secrets and tooling
+.env
+coverage.out
+.superpowers/
