@@ -348,11 +348,11 @@ There is no telemetry.
   but existing connections break when the IP changes.
 - Linux kill switch covers traffic from this machine (iptables `OUTPUT`).
   Containers or VMs that route through the host (`FORWARD`) are not covered.
-- **Not yet tested through a real Mullvad exit node** (IP change, kill switch,
-  rotation downtime), and not on a real Debian network. A real WireGuard
-  service test on Windows and CI on Linux pass; see
-  [docs/testing.md](docs/testing.md) for exactly what has and has not been
-  tested.
+- **Tested for real on Windows with Proton VPN Free**: IP change, rotation
+  between servers, auto mode, kill switch and leak checks. **Not yet tested**
+  through a paid Mullvad account or on a real Debian network (CI on Linux
+  passes). See [docs/testing.md](docs/testing.md) for exactly what has and
+  has not been tested.
 
 ### Proton VPN Free (pool) specifics
 
