@@ -1,0 +1,15 @@
+{
+  "defaults": {
+    "mode": "session",
+    "radius_km": 500,
+    "center": "auto",
+    "interval": "0s",
+    "prefer": "random",
+    "max_latency_ms": 0,
+    "failover": "",
+    "kill_switch": true,
+    "allow_lan": false,
+    "persist": "session",
+    "port": 51820
+  }
+}

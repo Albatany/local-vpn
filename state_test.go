@@ -94,3 +94,24 @@ func TestLock(t *testing.T) {
 		r2()
 	}
 }
+
+func TestExampleConfigValid(t *testing.T) {
+	data, err := os.ReadFile("config.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "config.json"), data, 0o644)
+	c, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, goos := range []string{"windows", "linux"} {
+		if err := c.Defaults.Validate(goos); err != nil {
+			t.Errorf("%s: %v", goos, err)
+		}
+	}
+	if c.Defaults != DefaultSettings() {
+		t.Errorf("example differs from DefaultSettings():\n%+v\n%+v", c.Defaults, DefaultSettings())
+	}
+}
