@@ -172,7 +172,7 @@ func (u *UI) Menu(title string, items []MenuItem, def int) int {
 	for _, it := range items {
 		w = max(w, utf8.RuneCountInString(it.Label))
 	}
-	fmt.Fprintf(u.out, "  %s\n", title)
+	fmt.Fprintf(u.out, "\n  %s\n", title)
 	for _, it := range items {
 		fmt.Fprintf(u.out, "    %s  %s%s\n", u.paint("1", it.Key), pad(it.Label, w+2), u.paint("2", it.Hint))
 	}
