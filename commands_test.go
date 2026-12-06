@@ -552,6 +552,67 @@ func TestNodesAndDoctorShowPool(t *testing.T) {
 	}
 }
 
+// Found in the real Proton run: the first check right after the handshake
+// failed, so no exit was recorded. The exit check retries.
+func TestStartPoolRetriesExitCheck(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n == 2 { // the first request through the new tunnel
+			w.WriteHeader(502)
+			return
+		}
+		fmt.Fprintf(w, `{"ip":"185.132.133.%d","organization":"WorldStream B.V.","mullvad_exit_ip":false}`, 100+n)
+	}))
+	t.Cleanup(srv.Close)
+	a.chk = Checker{Client: srv.Client(), Base: srv.URL, LeakURL: func(id, d string) string { return srv.URL + "/" + id }}
+	if code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("exit %d: %s", code, out())
+	}
+	if st, _ := LoadState(a.dir); st.ExitIP != "185.132.133.103" || st.ExitOrg != "WorldStream B.V." {
+		t.Errorf("exit = %q (%q), want the retried check's answer", st.ExitIP, st.ExitOrg)
+	}
+}
+
+// With no exit recorded, an elevated verify adopts the current exit if it is
+// provably not the real IP (the same rule as start); unelevated cannot tell.
+func TestVerifyPoolAdoptsExitWhenMissing(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	if code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("start: exit %d: %s", code, out())
+	}
+	st, _ := LoadState(a.dir)
+	st.ExitIP, st.ExitOrg = "", ""
+	SaveState(a.dir, st)
+	routes := map[string]string{
+		"/config":  `{"dns_leak_domain":"x","ipv4_url":"SRV/v4","ipv6_url":"SRV/v6"}`,
+		"/v4/json": `{"ip":"185.132.133.110","organization":"WorldStream B.V.","mullvad_exit_ip":false}`,
+		"/dns/":    `[{"ip":"198.51.100.9","organization":"WorldStream B.V.","mullvad_dns":false}]`,
+	}
+	out()
+	a.chk = checkerOn(checkServer(t, routes))
+	keyPath := filepath.Join(a.dir, "secret", "baseline.key")
+	key, _ := os.ReadFile(keyPath)
+	os.Remove(keyPath) // unelevated: the baseline key is unreadable
+	if code := run([]string{"verify"}, a); code != 1 {
+		t.Errorf("without the baseline key a missing exit cannot pass (exit %d)", code)
+	}
+	if st, _ := LoadState(a.dir); st.ExitIP != "" {
+		t.Error("an exit was adopted without the baseline")
+	}
+	os.WriteFile(keyPath, key, 0o600)
+	out()
+	if code := run([]string{"verify"}, a); code != 0 {
+		t.Errorf("elevated verify must adopt a non-real exit and pass (exit %d):\n%s", code, out())
+	}
+	if st, _ := LoadState(a.dir); st.ExitIP != "185.132.133.110" || st.ExitOrg != "WorldStream B.V." {
+		t.Errorf("adopted exit = %q (%q)", st.ExitIP, st.ExitOrg)
+	}
+}
+
 func TestStartNoNodesInRadius(t *testing.T) {
 	a, fp, out := newTestApp(t, true)
 	if code := run([]string{"start", "--center", "-1.61,103.61", "--radius", "50"}, a); code != 3 {

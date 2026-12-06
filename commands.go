@@ -462,6 +462,10 @@ func (st *State) setRelay(c Candidate) {
 // check answered and the exit is not Mullvad (an unreachable check is a warning).
 func (a *app) verifyExit(st *State, key []byte) bool {
 	info, err := a.chk.Detect(context.Background())
+	for try := 1; err != nil && try < 3; try++ {
+		a.tun.Sleep(time.Second) // the first request through a new tunnel can fail (seen on Proton)
+		info, err = a.chk.Detect(context.Background())
+	}
 	if err != nil {
 		a.ui.Step(StepWarn, "Verified", "could not reach the check service; run georotate verify later")
 		return true
@@ -1469,15 +1473,30 @@ func (a *app) verifyPool(st State, r Report) error {
 	if key := a.readBaselineKey(); key != nil {
 		real = func(v string) bool { m := macOf(key, v); return m == st.RealIPMAC || m == st.RealOrgMAC }
 	}
+	// No exit recorded (the check failed at connect): adopt the current one only
+	// if it is provably not the real IP, the same rule as start (design §5.4).
+	adopted := false
+	if st.ExitIP == "" && real != nil && r.IPv4 != nil && !real(r.IPv4.IP) {
+		st.ExitIP, st.ExitOrg, st.ExitCity, st.ExitCountry = r.IPv4.IP, clean(r.IPv4.Organization), clean(r.IPv4.City), clean(r.IPv4.Country)
+		st.PushExitIP(r.IPv4.IP)
+		adopted = true
+	}
 	v4, v6, dnsS := PoolStatuses(r, st.ExitIP, st.ExitOrg, real)
 	word := map[string]string{"pass": "Pass", "leak": "LEAK", "unverified": "Unverified", "error": "Failed", "blocked": "Blocked"}
 	switch v4 {
 	case "pass":
-		a.ui.Row("IPv4", a.ui.State("Pass"), r.IPv4.IP+" · the session's exit")
+		note := r.IPv4.IP + " · the session's exit"
+		if adopted {
+			note = r.IPv4.IP + " · not your real IP; recorded as the session's exit"
+		}
+		a.ui.Row("IPv4", a.ui.State("Pass"), note)
 	case "leak":
 		a.ui.Row("IPv4", a.ui.State("LEAK"), r.IPv4.IP+" · your real IP")
 	case "unverified":
 		note := r.IPv4.IP + " · not the session's exit " + st.ExitIP
+		if st.ExitIP == "" {
+			note = r.IPv4.IP + " · no exit recorded for this session yet"
+		}
 		if real == nil {
 			note += " (run elevated to check for your real IP)"
 		}
