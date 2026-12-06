@@ -131,8 +131,9 @@ func printHelp(w io.Writer) {
     doctor     Check requirements and leftovers
 
   Setup
-    config     show | import [--dry-run] <file.conf|file.zip> | set <key> <value>
+    config     show | import [--dry-run] [--city X] <file|zip|folder>... | pool clear | set <key> <value>
                georotate config import mullvad_wireguard_windows_sg_sin.zip
+               georotate config import C:\Users\you\Downloads\proton   (Proton VPN Free, free)
 
   Start flags
     --mode session|manual|auto|custom   (default session)
@@ -141,7 +142,7 @@ func printHelp(w io.Writer) {
     --prefer random|latency             --max-latency MS
     --failover same|next                --kill-switch on|off
     --allow-lan          --persist session|reboot
-    --port N             --dry-run
+    --port N             --provider auto|mullvad|pool   --dry-run
 
   Run without arguments in a terminal for the interactive menu.
   Network-changing commands need an elevated terminal (Windows) or sudo (Linux).

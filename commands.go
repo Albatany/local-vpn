@@ -81,6 +81,26 @@ func (a *app) identity() (Identity, error) {
 	return ReadIdentity(data)
 }
 
+// providerFor resolves the provider setting: auto uses the pool when it has
+// entries (the free path), otherwise Mullvad.
+func (a *app) providerFor(s Settings) string {
+	if s.Provider == "mullvad" || s.Provider == "pool" {
+		return s.Provider
+	}
+	if es, err := LoadPool(a.dir); err == nil && len(es) > 0 {
+		return "pool"
+	}
+	return "mullvad"
+}
+
+// poolIntervalErr enforces the pool's slower auto-rotation floor.
+func poolIntervalErr(s Settings) error {
+	if s.Mode == "auto" && s.Interval.Duration < PoolMinInterval {
+		return fmt.Errorf("the pool (Proton VPN Free) needs an auto interval of at least %s: its limits for free accounts are unknown", shortDur(PoolMinInterval))
+	}
+	return nil
+}
+
 func (a *app) relays(refresh bool) (*RelayList, error) {
 	l, notes, err := LoadRelays(context.Background(), a.dir, refresh, a.http, RelaysURL)
 	for _, n := range notes {
@@ -198,12 +218,13 @@ func cmdStart(a *app, args []string) error {
 	allowLAN := fs.Bool("allow-lan", s.AllowLAN, "")
 	persist := fs.String("persist", s.Persist, "")
 	port := fs.Int("port", s.Port, "")
+	provider := fs.String("provider", s.Provider, "")
 	fs.BoolVar(&a.dry, "dry-run", false, "")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	s.Mode, s.Center, s.Prefer, s.MaxLatencyMS, s.Failover = *mode, *center, *prefer, *maxLat, *failover
-	s.AllowLAN, s.Persist, s.Port = *allowLAN, *persist, *port
+	s.AllowLAN, s.Persist, s.Port, s.Provider = *allowLAN, *persist, *port, *provider
 	switch strings.ToLower(*ks) {
 	case "on", "true":
 		s.KillSwitch = true
@@ -238,6 +259,11 @@ func cmdStart(a *app, args []string) error {
 	}
 	if err := s.Validate(a.goos); err != nil {
 		return usageError{err.Error()}
+	}
+	if a.providerFor(s) == "pool" {
+		if err := poolIntervalErr(s); err != nil {
+			return usageError{err.Error()}
+		}
 	}
 	return a.startWith(s, cfg)
 }
@@ -839,20 +865,26 @@ func cmdConfig(a *app, args []string) error {
 	case "import":
 		fs := newFlags("config import")
 		fs.BoolVar(&a.dry, "dry-run", false, "")
+		city := fs.String("city", "", "")
 		if err := parseFlags(fs, args[1:]); err != nil {
 			return err
 		}
-		if fs.NArg() != 1 {
-			return usageError{"usage: georotate config import [--dry-run] <file.conf|file.zip>"}
+		if fs.NArg() < 1 {
+			return usageError{"usage: georotate config import [--dry-run] [--city \"City[, CC]\"] <file.conf|file.zip|folder>..."}
 		}
-		return configImport(a, fs.Arg(0))
+		return configImport(a, fs.Args(), *city)
+	case "pool":
+		if len(args) != 2 || args[1] != "clear" {
+			return usageError{"usage: georotate config pool clear"}
+		}
+		return configPoolClear(a)
 	case "set":
 		if len(args) != 3 {
 			return usageError{"usage: georotate config set <key> <value>"}
 		}
 		return configSet(a, args[1], args[2])
 	}
-	return usageError{fmt.Sprintf("unknown config action %q: use show, import or set", args[0])}
+	return usageError{fmt.Sprintf("unknown config action %q: use show, import, pool clear or set", args[0])}
 }
 
 func configShow(a *app) error {
@@ -870,6 +902,22 @@ func configShow(a *app) error {
 		a.ui.Row("Mullvad config", "not imported", "georotate config import <file.conf>")
 	default:
 		a.ui.Row("Mullvad config", "cannot check", "run elevated")
+	}
+	prov := d.Provider
+	if prov == "" {
+		prov = "auto"
+	}
+	a.ui.Row("provider", prov, "in use: "+a.providerFor(d))
+	switch pool, err := LoadPool(a.dir); {
+	case err != nil:
+		a.ui.Row("Pool", "unreadable", err.Error())
+	case len(pool) == 0:
+		a.ui.Row("Pool", "empty", "georotate config import <proton.conf>")
+	default:
+		a.ui.Row("Pool", fmt.Sprintf("%d server(s)", len(pool)), "")
+		for _, e := range pool {
+			a.ui.Text(fmt.Sprintf("    %s%s%s:%d", pad(e.Name, 16), pad(poolLocation(e), 24), e.Endpoint, e.Port))
+		}
 	}
 	a.ui.Row("mode", d.Mode, "")
 	a.ui.Row("radius_km", strconv.FormatFloat(d.RadiusKM, 'f', -1, 64), "")
@@ -890,14 +938,40 @@ func configShow(a *app) error {
 	return nil
 }
 
-// readConfFile reads a WireGuard config, or the first .conf inside a .zip
-// (Mullvad's download for several servers; they all share one key).
-func readConfFile(path string) ([]byte, error) {
+type confFile struct {
+	name string
+	data []byte
+}
+
+// readConfFiles reads a WireGuard config, every .conf in a .zip (Mullvad and
+// Proton downloads), or every .conf in a folder. Each file is size-capped.
+func readConfFiles(path string) ([]confFile, error) {
 	const maxConf, maxZip = 64 << 10, 8 << 20
 	tooLarge := errors.New("file is too large to be a WireGuard config")
 	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, err
+	}
+	if fi.IsDir() {
+		ents, err := os.ReadDir(path)
+		if err != nil {
+			return nil, err
+		}
+		var out []confFile
+		for _, e := range ents {
+			if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".conf") {
+				continue
+			}
+			fs, err := readConfFiles(filepath.Join(path, e.Name()))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", e.Name(), err)
+			}
+			out = append(out, fs...)
+		}
+		if len(out) == 0 {
+			return nil, errors.New("the folder contains no .conf file")
+		}
+		return out, nil
 	}
 	if fi.Size() > maxZip {
 		return nil, tooLarge
@@ -906,16 +980,17 @@ func readConfFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.HasPrefix(data, []byte("PK\x03\x04")) {
+	if !bytes.HasPrefix(data, []byte("PK")) {
 		if len(data) > maxConf {
 			return nil, tooLarge
 		}
-		return data, nil
+		return []confFile{{filepath.Base(path), data}}, nil
 	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, fmt.Errorf("not a readable zip: %w", err)
 	}
+	var out []confFile
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".conf") || f.UncompressedSize64 > maxConf {
 			continue
@@ -930,16 +1005,47 @@ func readConfFile(path string) ([]byte, error) {
 			return nil, err
 		}
 		if len(b) <= maxConf {
-			return b, nil
+			out = append(out, confFile{filepath.Base(f.Name), b})
 		}
 	}
-	return nil, errors.New("the zip contains no WireGuard .conf file")
+	if len(out) == 0 {
+		return nil, errors.New("the zip contains no WireGuard .conf file")
+	}
+	return out, nil
 }
 
-func configImport(a *app, path string) error {
-	data, err := readConfFile(path)
+// confPeerKey returns the [Peer] PublicKey of a config, or "".
+func confPeerKey(data []byte) string {
+	entries, err := parseConf(data)
 	if err != nil {
-		return usageError{err.Error()}
+		return ""
+	}
+	for _, e := range entries {
+		if e.section == "peer" && strings.EqualFold(e.key, "publickey") {
+			return e.value
+		}
+	}
+	return ""
+}
+
+func poolLocation(e PoolEntry) string {
+	loc := e.City + ", " + e.Country
+	if e.Approx {
+		loc = "≈ " + loc
+	}
+	return loc
+}
+
+// configImport routes each config: a Mullvad relay peer goes to the Mullvad
+// identity (all Mullvad configs share one key), anything else to the pool.
+func configImport(a *app, paths []string, city string) error {
+	var files []confFile
+	for _, p := range paths {
+		fs, err := readConfFiles(p)
+		if err != nil {
+			return usageError{fmt.Sprintf("%s: %v", p, err)}
+		}
+		files = append(files, fs...)
 	}
 	release, err := a.begin()
 	if err != nil {
@@ -948,30 +1054,104 @@ func configImport(a *app, path string) error {
 	defer release()
 	relays, err := a.relays(false)
 	if err != nil {
-		return fmt.Errorf("the relay list is needed to check the config: %w", err)
+		return fmt.Errorf("the relay list is needed to tell Mullvad configs apart: %w", err)
 	}
-	id, dropped, err := ParseMullvadConf(data, func(k string) bool { _, ok := relays.ByKey(k); return ok })
+	isMullvad := func(k string) bool { _, ok := relays.ByKey(k); return ok }
+	var id *Identity
+	var dropped, added []string
+	var add []PoolEntry
+	keys := map[string]string{}
+	for _, f := range files {
+		if isMullvad(confPeerKey(f.data)) {
+			if id != nil {
+				continue // the same key and address as the first one
+			}
+			x, d, err := ParseMullvadConf(f.data, isMullvad)
+			if err != nil {
+				return usageError{f.name + ": " + err.Error()}
+			}
+			id, dropped = &x, append(dropped, d...)
+			continue
+		}
+		e, priv, d, err := ParsePoolConf(f.data, f.name, city)
+		if err != nil {
+			return usageError{f.name + ": " + err.Error()}
+		}
+		add, dropped = append(add, e), append(dropped, d...)
+		keys[e.PeerKey] = priv
+		added = append(added, fmt.Sprintf("%s%s%s:%d", pad(e.Name, 16), pad(poolLocation(e), 24), e.Endpoint, e.Port))
+	}
+	old, err := LoadPool(a.dir)
+	if err != nil {
+		return err
+	}
+	merged, err := MergePool(old, add)
 	if err != nil {
 		return usageError{err.Error()}
 	}
 	a.ui.Header("config import")
+	if id != nil {
+		a.ui.Step(StepOK, "Mullvad", "config valid · address "+id.Address)
+	}
+	if len(add) > 0 {
+		a.ui.Step(StepOK, "Pool", fmt.Sprintf("%d server(s)", len(add)))
+		for _, l := range added {
+			a.ui.Text("    " + l)
+		}
+	}
+	if len(dropped) > 0 {
+		a.ui.Step(StepWarn, "Ignored", strings.Join(dropped, ", ")+" (scripts are never imported)")
+	}
 	if a.dry {
+		a.ui.Rule()
 		a.ui.Text("Dry run: the config is valid; nothing was saved.")
 		return nil
 	}
 	if err := a.plat.EnsureSecretDir(); err != nil {
 		return err
 	}
-	if err := writeAtomic(filepath.Join(a.plat.SecretDir(), "identity.conf"), []byte(RenderIdentity(id)), 0o600); err != nil {
+	if id != nil {
+		if err := writeAtomic(filepath.Join(a.plat.SecretDir(), "identity.conf"), []byte(RenderIdentity(*id)), 0o600); err != nil {
+			return err
+		}
+	}
+	if len(add) > 0 {
+		ks, err := LoadPoolKeys(a.plat.SecretDir())
+		if err != nil {
+			return err
+		}
+		for k, v := range keys {
+			ks[k] = v
+		}
+		// Keys first: the pool must never name a server without its key.
+		if err := SavePoolKeys(a.plat.SecretDir(), ks); err != nil {
+			return err
+		}
+		if err := SavePool(a.dir, merged); err != nil {
+			return err
+		}
+	}
+	a.ui.Step(StepOK, "Saved", "keys readable by administrator/root only")
+	a.ui.Rule()
+	if len(add) > 0 {
+		a.ui.Text(fmt.Sprintf("The pool now has %d server(s); georotate uses it automatically.", len(merged)))
+	}
+	a.ui.Text("Delete the downloaded files now: they contain your private key.")
+	return nil
+}
+
+func configPoolClear(a *app) error {
+	release, err := a.begin()
+	if err != nil {
 		return err
 	}
-	a.ui.Step(StepOK, "Identity", "saved (administrator/root only)")
-	a.ui.Step(StepOK, "Address", id.Address)
-	if len(dropped) > 0 {
-		a.ui.Step(StepWarn, "Ignored", strings.Join(dropped, ", ")+" (scripts are never imported)")
+	defer release()
+	for _, p := range []string{filepath.Join(a.dir, "pool.json"), filepath.Join(a.plat.SecretDir(), "pool-keys.json")} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 	}
-	a.ui.Rule()
-	a.ui.Text("Delete the downloaded file now: it contains your private key.")
+	a.ui.Text("The pool is empty.")
 	return nil
 }
 
@@ -1008,6 +1188,8 @@ func configSet(a *app, key, value string) error {
 		}
 	case "failover":
 		d.Failover = value
+	case "provider":
+		d.Provider = value
 	case "kill_switch", "allow_lan":
 		var b bool
 		switch strings.ToLower(value) {

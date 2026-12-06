@@ -47,11 +47,12 @@ type Settings struct {
 	AllowLAN     bool     `json:"allow_lan"`
 	Persist      string   `json:"persist"` // session | reboot
 	Port         int      `json:"port"`
+	Provider     string   `json:"provider"` // auto | mullvad | pool
 }
 
 func DefaultSettings() Settings {
 	return Settings{Mode: "session", RadiusKM: 500, Center: "auto", Prefer: "random",
-		KillSwitch: true, Persist: "session", Port: 51820}
+		KillSwitch: true, Persist: "session", Port: 51820, Provider: "auto"}
 }
 
 // EffectiveFailover resolves the mode default: stay on the node for
@@ -92,6 +93,12 @@ func (s Settings) Validate(goos string) error {
 		return fmt.Errorf("invalid persist %q: use session or reboot", s.Persist)
 	case s.Port < 1 || s.Port > 65535:
 		return fmt.Errorf("invalid port %d", s.Port)
+	case !oneOf(s.Provider, "", "auto", "mullvad", "pool"):
+		return fmt.Errorf("invalid provider %q: use auto, mullvad or pool", s.Provider)
+	case s.Provider == "pool":
+		if err := poolIntervalErr(s); err != nil {
+			return err
+		}
 	case goos == "windows" && s.AllowLAN && s.KillSwitch:
 		return errors.New("on Windows, WireGuard's kill switch blocks all LAN traffic; to reach LAN devices use --allow-lan with --kill-switch off (weaker protection)")
 	}

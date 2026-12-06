@@ -230,6 +230,125 @@ func TestConfigImportDryRunValidatesUnelevated(t *testing.T) {
 	}
 }
 
+// savePoolFixture puts the Proton sample (and optionally more entries) in the pool.
+func savePoolFixture(t *testing.T, a *app, extra ...PoolEntry) PoolEntry {
+	t.Helper()
+	e, priv, _, err := ParsePoolConf(protonConf(t, nil), "nl.conf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := append([]PoolEntry{e}, extra...)
+	keys := map[string]string{}
+	for _, x := range es {
+		keys[x.PeerKey] = priv
+	}
+	if err := SavePool(a.dir, es); err != nil {
+		t.Fatal(err)
+	}
+	if err := SavePoolKeys(filepath.Join(a.dir, "secret"), keys); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestProviderAutoRule(t *testing.T) {
+	a, _, _ := newTestApp(t, true)
+	s := DefaultSettings()
+	if s.Provider != "auto" {
+		t.Errorf("default provider = %q, want auto", s.Provider)
+	}
+	if p := a.providerFor(s); p != "mullvad" {
+		t.Errorf("empty pool: auto = %s, want mullvad", p)
+	}
+	savePoolFixture(t, a)
+	if p := a.providerFor(s); p != "pool" {
+		t.Errorf("pool with entries: auto = %s, want pool", p)
+	}
+	s.Provider = "mullvad"
+	if p := a.providerFor(s); p != "mullvad" {
+		t.Errorf("explicit mullvad = %s", p)
+	}
+	s.Provider = "bogus"
+	if err := s.Validate("linux"); err == nil {
+		t.Error("an unknown provider must be refused")
+	}
+}
+
+func TestConfigImportRoutesProtonToPool(t *testing.T) {
+	a, fp, out := newTestApp(t, false) // unelevated: dry-run only
+	src := t.TempDir()
+	os.WriteFile(filepath.Join(src, "a-NL-FREE-223.conf"), protonConf(t, nil), 0o644)
+	os.WriteFile(filepath.Join(src, "b.conf"), protonConf(t, func(s string) string {
+		s = strings.Replace(s, protonPeer, protonPeer2, 1)
+		return strings.Replace(s, "# NL-FREE#223", "# JP-FREE#7", 1)
+	}), 0o644)
+	mv, err := os.ReadFile("testdata/mullvad_sample.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(src, "mullvad.conf"), mv, 0o644)
+	os.WriteFile(filepath.Join(src, "notes.txt"), []byte("not a config"), 0o644)
+	idPath := filepath.Join(a.dir, "secret", "identity.conf")
+	os.Remove(idPath)
+
+	if code := run([]string{"config", "import", "--dry-run", src}, a); code != 0 {
+		t.Fatalf("dry-run: exit %d: %s", code, out())
+	}
+	o := out()
+	for _, want := range []string{"NL-FREE#223", "JP-FREE#7", "Mullvad", "nothing was saved"} {
+		if !strings.Contains(o, want) {
+			t.Errorf("dry-run output misses %q:\n%s", want, o)
+		}
+	}
+	if es, _ := LoadPool(a.dir); len(es) != 0 {
+		t.Error("dry-run saved the pool")
+	}
+
+	fp.elevated = true
+	if code := run([]string{"config", "import", src}, a); code != 0 {
+		t.Fatalf("import: exit %d: %s", code, out())
+	}
+	o = out()
+	if es, err := LoadPool(a.dir); err != nil || len(es) != 2 {
+		t.Fatalf("pool = %+v, %v; want 2 entries", es, err)
+	}
+	if keys, _ := LoadPoolKeys(filepath.Join(a.dir, "secret")); keys[protonPeer] != protonPriv || keys[protonPeer2] != protonPriv {
+		t.Error("pool keys not saved")
+	}
+	if _, err := os.Stat(idPath); err != nil {
+		t.Error("the Mullvad config must still go to the Mullvad identity")
+	}
+	if strings.Contains(o, protonPriv) || strings.Contains(o, privKey) {
+		t.Error("import output shows a private key")
+	}
+}
+
+func TestConfigPoolClear(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	if code := run([]string{"config", "pool", "clear"}, a); code != 0 {
+		t.Fatalf("exit %d: %s", code, out())
+	}
+	if es, _ := LoadPool(a.dir); len(es) != 0 {
+		t.Error("pool not cleared")
+	}
+	if k, _ := LoadPoolKeys(filepath.Join(a.dir, "secret")); len(k) != 0 {
+		t.Error("pool keys not cleared")
+	}
+}
+
+func TestPoolAutoIntervalFloor(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	code := run([]string{"start", "--mode", "auto", "--interval", "1m", "--center", "Rotterdam", "--radius", "100"}, a)
+	if o := out(); code != 2 || !strings.Contains(o, "5m") {
+		t.Errorf("pool + auto 1m: exit %d, want 2 naming 5m: %s", code, o)
+	}
+	if len(fp.calls) != 0 {
+		t.Errorf("nothing may change: %v", fp.calls)
+	}
+}
+
 func TestStartNoNodesInRadius(t *testing.T) {
 	a, fp, out := newTestApp(t, true)
 	if code := run([]string{"start", "--center", "-1.61,103.61", "--radius", "50"}, a); code != 3 {
