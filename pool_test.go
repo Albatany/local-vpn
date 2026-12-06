@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -146,5 +147,40 @@ func TestPoolStorageSplit(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "pool.json"), []byte(`[{"name":"x","endpoint":"evil.example","port":1}]`), 0o644)
 	if _, err := LoadPool(dir); err == nil {
 		t.Error("an invalid entry in pool.json must be refused")
+	}
+}
+
+// Design §5.6: pass needs a positive match with the session exit; leak only on
+// a baseline match; anything else is unverified, never pass by elimination.
+func TestPoolStatuses(t *testing.T) {
+	const realIP, realOrg = "203.0.113.7", "Home ISP"
+	isReal := func(v string) bool { return v == realIP || v == realOrg }
+	ip := func(v, org string) *IPInfo { return &IPInfo{IP: v, Organization: org} }
+	res := func(orgs ...string) []Resolver {
+		var rs []Resolver
+		for _, o := range orgs {
+			rs = append(rs, Resolver{IP: "198.51.100.9", Organization: o})
+		}
+		return rs
+	}
+	cases := []struct {
+		name         string
+		r            Report
+		real         func(string) bool
+		v4, v6, dnsS string
+	}{
+		{"through the tunnel", Report{IPv4: ip("185.1.1.1", "Datacamp"), Resolvers: res("Datacamp")}, isReal, "pass", "blocked", "pass"},
+		{"real connection", Report{IPv4: ip(realIP, realOrg), Resolvers: res(realOrg)}, isReal, "leak", "blocked", "leak"},
+		{"other exit, unelevated", Report{IPv4: ip("185.9.9.9", "Other"), Resolvers: res("Google")}, nil, "unverified", "blocked", "unverified"},
+		{"third-party DNS", Report{IPv4: ip("185.1.1.1", "Datacamp"), Resolvers: res("Datacamp", "Google")}, isReal, "pass", "blocked", "unverified"},
+		{"IPv6 leak", Report{IPv4: ip("185.1.1.1", "Datacamp"), IPv6: ip("2001:db8::1", realOrg), Resolvers: res("Datacamp")}, isReal, "pass", "leak", "pass"},
+		{"IPv6 through the tunnel", Report{IPv4: ip("185.1.1.1", "Datacamp"), IPv6: ip("2a01:db8::1", "Datacamp"), Resolvers: res("Datacamp")}, isReal, "pass", "pass", "pass"},
+		{"checks failed", Report{CfgErr: errors.New("down")}, isReal, "error", "error", "error"},
+	}
+	for _, c := range cases {
+		v4, v6, dnsS := PoolStatuses(c.r, "185.1.1.1", "Datacamp", c.real)
+		if v4 != c.v4 || v6 != c.v6 || dnsS != c.dnsS {
+			t.Errorf("%s: got %s/%s/%s, want %s/%s/%s", c.name, v4, v6, dnsS, c.v4, c.v6, c.dnsS)
+		}
 	}
 }

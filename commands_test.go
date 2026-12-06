@@ -510,6 +510,48 @@ func TestRotatePoolSkipsDifferentAddress(t *testing.T) {
 	}
 }
 
+func TestVerifyPoolSession(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	if code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("start: exit %d: %s", code, out())
+	}
+	st, _ := LoadState(a.dir) // exit 185.65.134.2, org "Org 2"
+	routes := func(ip string, dnsOrg string) map[string]string {
+		return map[string]string{
+			"/config":  `{"dns_leak_domain":"x","ipv4_url":"SRV/v4","ipv6_url":"SRV/v6"}`,
+			"/v4/json": `{"ip":"` + ip + `","organization":"Org 2","mullvad_exit_ip":false}`,
+			"/dns/":    `[{"ip":"198.51.100.9","organization":"` + dnsOrg + `","mullvad_dns":false}]`,
+		}
+	}
+	out()
+	a.chk = checkerOn(checkServer(t, routes(st.ExitIP, "Org 2")))
+	if code := run([]string{"verify"}, a); code != 0 {
+		t.Errorf("positive match must pass (exit %d):\n%s", code, out())
+	} else if o := out(); !strings.Contains(o, "All checks passed") || strings.Contains(o, "Mullvad exit") {
+		t.Errorf("pool verify output:\n%s", o)
+	}
+	a.chk = checkerOn(checkServer(t, routes("185.65.134.99", "Org 2")))
+	if code := run([]string{"verify"}, a); code != 1 || !strings.Contains(out(), "Unverified") {
+		t.Errorf("a different IP must be unverified, not pass (exit %d)", code)
+	}
+}
+
+func TestNodesAndDoctorShowPool(t *testing.T) {
+	a, _, out := newTestApp(t, false) // read-only commands work unelevated
+	savePoolFixture(t, a, poolEntry2(t, nil))
+	if code := run([]string{"nodes", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("nodes: exit %d: %s", code, out())
+	}
+	if o := out(); !strings.Contains(o, "NL-FREE#223") || !strings.Contains(o, "NL-FREE#224") || !strings.Contains(o, "≈ Rotterdam") {
+		t.Errorf("nodes must list the pool:\n%s", o)
+	}
+	run([]string{"doctor"}, a)
+	if o := out(); !strings.Contains(o, "pool") || !strings.Contains(o, "2 server") {
+		t.Errorf("doctor must show the pool:\n%s", o)
+	}
+}
+
 func TestStartNoNodesInRadius(t *testing.T) {
 	a, fp, out := newTestApp(t, true)
 	if code := run([]string{"start", "--center", "-1.61,103.61", "--radius", "50"}, a); code != 3 {

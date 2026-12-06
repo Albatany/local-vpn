@@ -737,7 +737,18 @@ func cmdStatus(a *app, args []string) error {
 	} else {
 		a.ui.Row("Public IP", "unknown", "run georotate verify")
 	}
-	a.ui.Row("Exit location", fmt.Sprintf("%s, %s", st.RelayCity, st.RelayCountry), st.Relay)
+	loc := fmt.Sprintf("%s, %s", st.RelayCity, st.RelayCountry)
+	if st.Provider == "pool" {
+		a.ui.Row("Provider", "pool", "your own WireGuard configs")
+		if es, err := LoadPool(a.dir); err == nil {
+			for _, e := range es {
+				if e.PeerKey == st.RelayKey && e.Approx {
+					loc = "≈ " + loc
+				}
+			}
+		}
+	}
+	a.ui.Row("Exit location", loc, st.Relay)
 	a.ui.Row("Center", st.Center.Label, fmt.Sprintf("%.2f, %.2f", st.Center.Point.Lat, st.Center.Point.Lon))
 	a.ui.Row("Radius", fmtKM(st.Settings.RadiusKM), "")
 	a.ui.Row("Distance", fmtKM(st.DistanceKM), "")
@@ -920,17 +931,35 @@ func cmdNodes(a *app, args []string) error {
 			return err
 		}
 	}
-	relays, err := a.relays(*refresh)
-	if err != nil {
-		return err
+	provider := a.providerFor(cfg.Defaults)
+	if st.Active && st.Provider != "" {
+		provider = st.Provider
 	}
-	cands := InRadius(relays.Relays, c.Point, r)
+	var list []Relay
+	approx := map[string]bool{}
+	if provider == "pool" {
+		es, err := LoadPool(a.dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range es {
+			list = append(list, e.Relay())
+			approx[e.PeerKey] = e.Approx
+		}
+	} else {
+		relays, err := a.relays(*refresh)
+		if err != nil {
+			return err
+		}
+		list = relays.Relays
+	}
+	cands := InRadius(list, c.Point, r)
 	a.ui.Header("nodes")
 	a.ui.Row("Center", c.Label, fmt.Sprintf("%.2f, %.2f", c.Point.Lat, c.Point.Lon))
 	a.ui.Row("Radius", fmtKM(r), fmt.Sprintf("%d exit nodes", len(cands)))
 	a.ui.Rule()
 	if len(cands) == 0 {
-		if n, ok := Nearest(relays.Relays, c.Point); ok {
+		if n, ok := Nearest(list, c.Point); ok {
 			a.ui.Text(fmt.Sprintf("No exit node within %s. Nearest: %s, %s at %s.", fmtKM(r), n.Relay.City, n.Relay.Country, fmtKM(n.DistanceKM)))
 		}
 		return nil
@@ -950,7 +979,11 @@ func cmdNodes(a *app, args []string) error {
 		if cd.Relay.Hostname == st.Relay && st.Active {
 			mark = "*"
 		}
-		a.ui.Text(fmt.Sprintf("%s %s%s%8s  %s", mark, pad(cd.Relay.Hostname, 16), pad(cd.Relay.City, 16), fmtKM(cd.DistanceKM), lat))
+		city := cd.Relay.City
+		if approx[cd.Relay.PublicKey] {
+			city = "≈ " + city
+		}
+		a.ui.Text(fmt.Sprintf("%s %s%s%8s  %s", mark, pad(cd.Relay.Hostname, 16), pad(city, 16), fmtKM(cd.DistanceKM), lat))
 	}
 	if !ping {
 		a.ui.Text("", "Latency is measured when run elevated (administrator/sudo).")
@@ -1366,6 +1399,9 @@ func cmdVerify(a *app, args []string) error {
 	st, _ := LoadState(a.dir)
 	a.ui.Header("verify")
 	r := a.chk.Verify(context.Background())
+	if st.Active && st.Provider == "pool" {
+		return a.verifyPool(st, r)
+	}
 	switch {
 	case r.IPv4 == nil:
 		a.ui.Row("IPv4", a.ui.State("Failed"), errString(r.IPv4Err))
@@ -1427,6 +1463,68 @@ func cmdVerify(a *app, args []string) error {
 	return nil
 }
 
+// verifyPool reports a pool session against its own exit (design §5.6).
+func (a *app) verifyPool(st State, r Report) error {
+	var real func(string) bool
+	if key := a.readBaselineKey(); key != nil {
+		real = func(v string) bool { m := macOf(key, v); return m == st.RealIPMAC || m == st.RealOrgMAC }
+	}
+	v4, v6, dnsS := PoolStatuses(r, st.ExitIP, st.ExitOrg, real)
+	word := map[string]string{"pass": "Pass", "leak": "LEAK", "unverified": "Unverified", "error": "Failed", "blocked": "Blocked"}
+	switch v4 {
+	case "pass":
+		a.ui.Row("IPv4", a.ui.State("Pass"), r.IPv4.IP+" · the session's exit")
+	case "leak":
+		a.ui.Row("IPv4", a.ui.State("LEAK"), r.IPv4.IP+" · your real IP")
+	case "unverified":
+		note := r.IPv4.IP + " · not the session's exit " + st.ExitIP
+		if real == nil {
+			note += " (run elevated to check for your real IP)"
+		}
+		a.ui.Row("IPv4", a.ui.State("Unverified"), note)
+	default:
+		a.ui.Row("IPv4", a.ui.State("Failed"), errString(r.IPv4Err))
+	}
+	if r.IPv4 != nil {
+		a.ui.Row("Location", fmt.Sprintf("%s, %s", clean(r.IPv4.City), clean(r.IPv4.Country)), "as seen by websites (GeoIP)")
+	}
+	switch v6 {
+	case "blocked":
+		a.ui.Row("IPv6", a.ui.State("Blocked"), "no IPv6 egress (no leak)")
+	case "error":
+		a.ui.Row("IPv6", a.ui.State("Failed"), "not tested: "+errString(r.CfgErr))
+	default:
+		a.ui.Row("IPv6", a.ui.State(word[v6]), r.IPv6.IP+" · "+clean(r.IPv6.Organization))
+	}
+	var orgs []string
+	for _, x := range r.Resolvers {
+		orgs = append(orgs, clean(x.Organization))
+	}
+	if dnsS == "error" {
+		a.ui.Row("DNS", a.ui.State("Failed"), errString(r.DNSErr))
+	} else {
+		a.ui.Row("DNS", a.ui.State(word[dnsS]), strings.Join(orgs, ", "))
+	}
+	a.ui.Rule()
+	st.IPv6, st.DNS = v6, dnsS
+	if v4 == "pass" {
+		st.VerifiedAt = a.now()
+	}
+	if !a.dry {
+		SaveState(a.dir, st) // best effort: may need elevation on Windows
+	}
+	switch {
+	case v4 == "leak" || v6 == "leak" || dnsS == "leak":
+		a.ui.Text("Protection problem detected. If it persists: georotate restore,", "then georotate start.")
+		return exitError{code: 1}
+	case v4 != "pass" || dnsS != "pass" || (v6 != "pass" && v6 != "blocked"):
+		a.ui.Text("Some checks are not a pass (see above).", "Unverified means georotate could not prove where the traffic leaves.")
+		return exitError{code: 1}
+	}
+	a.ui.Text("All checks passed: traffic and DNS leave through the tunnel (" + st.ExitOrg + ").")
+	return nil
+}
+
 func errString(err error) string {
 	if err == nil {
 		return ""
@@ -1441,6 +1539,16 @@ func cmdDoctor(a *app, args []string) error {
 		return err
 	}
 	checks := a.plat.Doctor()
+	cfg, _ := LoadConfig(a.dir)
+	if a.providerFor(cfg.Defaults) == "pool" {
+		es, err := LoadPool(a.dir)
+		detail := fmt.Sprintf("pool · %d server(s)", len(es))
+		if err != nil {
+			detail = err.Error()
+		}
+		checks = append(checks, Check{Name: "Exit nodes", OK: err == nil && len(es) > 0, Detail: detail,
+			Fix: "georotate config import <proton.conf|folder>"})
+	}
 	_, statErr := os.Stat(filepath.Join(a.plat.SecretDir(), "identity.conf"))
 	idDetail := "imported"
 	switch {
@@ -1449,8 +1557,10 @@ func cmdDoctor(a *app, args []string) error {
 	case statErr != nil:
 		idDetail = "cannot check without elevation"
 	}
-	checks = append(checks, Check{Name: "Mullvad config", OK: statErr == nil, Detail: idDetail,
-		Fix: "download a WireGuard config from your Mullvad account, then: georotate config import <file.conf>"})
+	if a.providerFor(cfg.Defaults) != "pool" {
+		checks = append(checks, Check{Name: "Mullvad config", OK: statErr == nil, Detail: idDetail,
+			Fix: "download a WireGuard config from your Mullvad account, then: georotate config import <file.conf>"})
+	}
 	if l, err := readRelayCache(filepath.Join(a.dir, "relays.json")); err == nil {
 		age := time.Since(l.Fetched)
 		checks = append(checks, Check{Name: "Relay list cache", OK: age < 7*24*time.Hour,

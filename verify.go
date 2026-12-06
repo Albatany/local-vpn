@@ -273,3 +273,47 @@ func triggerDNSAddr(addr string) error {
 	_, err = conn.Write(q)
 	return err
 }
+
+// PoolStatuses judges a pool session (design §5.6). pass needs a positive
+// match with the session exit; leak needs a match with the HMAC baseline of
+// the real connection (real is nil when the baseline key is unreadable);
+// everything else is "unverified", never a pass by elimination.
+func PoolStatuses(r Report, exitIP, exitOrg string, real func(string) bool) (ipv4, ipv6, dns string) {
+	isReal := func(v string) bool { return real != nil && v != "" && real(v) }
+	switch {
+	case r.IPv4 == nil:
+		ipv4 = "error"
+	case exitIP != "" && r.IPv4.IP == exitIP:
+		ipv4 = "pass"
+	case isReal(r.IPv4.IP):
+		ipv4 = "leak"
+	default:
+		ipv4 = "unverified"
+	}
+	switch {
+	case r.CfgErr != nil:
+		ipv6 = "error"
+	case r.IPv6 == nil:
+		ipv6 = "blocked"
+	case isReal(r.IPv6.IP) || isReal(clean(r.IPv6.Organization)):
+		ipv6 = "leak"
+	case exitOrg != "" && clean(r.IPv6.Organization) == exitOrg:
+		ipv6 = "pass"
+	default:
+		ipv6 = "unverified"
+	}
+	if len(r.Resolvers) == 0 {
+		return ipv4, ipv6, "error"
+	}
+	dns = "pass"
+	for _, x := range r.Resolvers {
+		org := clean(x.Organization)
+		if isReal(org) {
+			return ipv4, ipv6, "leak"
+		}
+		if exitOrg == "" || org != exitOrg {
+			dns = "unverified"
+		}
+	}
+	return ipv4, ipv6, dns
+}
