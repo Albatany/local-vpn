@@ -3,10 +3,15 @@
 [![CI](https://github.com/Albatany/local-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/Albatany/local-vpn/actions/workflows/ci.yml)
 
 **Geographic IP rotation from the command line.** georotate routes all of your
-device's traffic through a real [Mullvad VPN](https://mullvad.net) WireGuard
-exit node, chosen at random **inside a radius you set** around a fixed center,
-and changes it **only when you decide**: once per session, on demand, or on an
-interval.
+device's traffic through a real WireGuard exit node, chosen at random **inside
+a radius you set** around a fixed center, and changes it **only when you
+decide**: once per session, on demand, or on an interval.
+
+Exit nodes come from either:
+- **Proton VPN Free** (free): WireGuard configs you download from your own free
+  Proton account. See [Set up Proton VPN Free](#set-up-proton-vpn-free-free).
+- **[Mullvad VPN](https://mullvad.net)** (paid): every relay, with city
+  coordinates, from one account key.
 
 Illustrative example (relay names and distances from the real relay list; IP and timings are examples):
 
@@ -32,13 +37,14 @@ Illustrative example (relay names and distances from the real relay list; IP and
 - Kill switch, DNS and IPv6 leak protection, and a live leak check (`georotate verify`).
 - No telemetry, no tracking, no browsing logs.
 
-> georotate is an independent open-source project. It is **not affiliated with Mullvad**.
+> georotate is an independent open-source project. It is **not affiliated with Mullvad or Proton**.
 
 ## Contents
 
 - [How it works](#how-it-works)
 - [Requirements and costs](#requirements-and-costs)
 - [Install](#install)
+- [Set up Proton VPN Free (free)](#set-up-proton-vpn-free-free)
 - [Set up your Mullvad config](#set-up-your-mullvad-config)
 - [Quick start](#quick-start)
 - [Modes](#modes)
@@ -86,18 +92,23 @@ Illustrative example (relay names and distances from the real relay list; IP and
 | DNS manager | built in | systemd-resolved, or `sudo apt install openresolv` |
 | Rights | an elevated terminal (*Run as administrator*) to connect | `sudo` to connect |
 
-You also need a **Mullvad VPN account**, which is paid: a flat monthly fee,
-€5 at the time of writing (check mullvad.net for current pricing).
-georotate uses one device key on that account.
+You also need exit nodes from one of these:
 
-Why a paid provider?
-- No free source offers real, safe exit nodes spread across many locations.
-  - Public proxy lists are untrusted.
-  - VPN Gate is volunteer-run and keeps logs of visited hostnames.
-  - Tor is not system-wide.
-- Mullvad publishes its relay list with city coordinates, which is what makes
-  the radius feature possible. One key also works on every relay, which is
-  what makes rotation instant.
+| | Proton VPN Free | Mullvad |
+|---|---|---|
+| Cost | **free** (unlimited data) | paid: €5/month at the time of writing |
+| Locations | about 10 countries, free servers only | every Mullvad relay (about 50 countries) |
+| Servers georotate uses | the configs you download (one server each) | the whole relay list, automatically |
+| Location precision | country (`≈ Rotterdam, NL`), or `--city` | city |
+| Rotation | key and peer switched in one step (about one handshake of downtime) | pre-handshake, then switch |
+| Devices | 1 at a time | 5 |
+| Verify | positive match with the session's exit | Mullvad's own exit and DNS flags |
+
+Why not other free sources?
+- Public proxy lists are untrusted.
+- VPN Gate is volunteer-run and keeps logs of visited hostnames.
+- Tor is not system-wide on Windows and carries TCP only.
+- Cloudflare WARP cannot choose an exit location.
 
 ## Install
 
@@ -124,6 +135,31 @@ git clone https://github.com/Albatany/local-vpn.git
 cd local-vpn
 go build -trimpath -o georotate .    # use -o georotate.exe on Windows
 ```
+
+## Set up Proton VPN Free (free)
+
+1. Create a free account at proton.me (you do this yourself; georotate never
+   asks for your email or password).
+2. Sign in at account.protonvpn.com and go to **Downloads → WireGuard
+   configuration**. Choose platform **Windows** (also fine for Linux), keep
+   the default options, and download a config for each **free** server you
+   want to rotate between. Two or more are needed to rotate.
+3. Put the `.conf` files in one folder and import it in an elevated
+   terminal (or with `sudo`). `--dry-run` checks them first, unelevated:
+   ```
+   georotate config import --dry-run C:\Users\you\Downloads\proton
+   georotate config import C:\Users\you\Downloads\proton
+   ```
+4. **Delete the downloaded files.** They contain your private keys.
+
+georotate reads the server name from each file (`# NL-FREE#223`) and places it
+at the largest city of that country, marked approximate. Pass `--city
+"Amsterdam"` to set it yourself. With a non-empty pool, `provider auto` uses
+it; switch with `georotate config set provider mullvad|pool`.
+
+georotate rejects configs that could leak: hostname endpoints (resolved
+outside the tunnel), split tunnels, and configs without DNS. Free servers can
+be busy; if a handshake fails, try again or rotate.
 
 ## Set up your Mullvad config
 
@@ -313,6 +349,20 @@ There is no telemetry.
   service test on Windows and CI on Linux pass; see
   [docs/testing.md](docs/testing.md) for exactly what has and has not been
   tested.
+
+### Proton VPN Free (pool) specifics
+
+- Only the servers you imported are used; their location is the country's
+  largest city unless you gave `--city`.
+- Rotation switches key and peer in one `wg set`: about one handshake without
+  traffic (never outside the tunnel). Only servers with the same tunnel
+  address can be switched live; Proton uses 10.2.0.2 for all of them.
+- Auto rotation is at most every 5 minutes on the pool. Proton's limits for
+  free accounts are not published.
+- `verify` passes only when the current IP is the session's exit and the DNS
+  resolvers belong to the same organization; otherwise it says *unverified*.
+  georotate keeps a keyed hash of your real IP and ISP (never the plain
+  values) to detect a leak; reading it needs an elevated terminal.
 
 ## Troubleshooting
 

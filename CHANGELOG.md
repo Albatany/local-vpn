@@ -23,4 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   `--dry-run` for every network-changing command.
 - `config import` accepts Mullvad's `.zip` download and `--dry-run`
   (validates without elevation, saves nothing).
+- **Free exit nodes: a config pool for Proton VPN Free.** Import WireGuard
+  configs (files, zips, folders) from your own free Proton account;
+  georotate places each server by its country code (or `--city`), rotates
+  by switching key and peer in one `wg set`, and verifies by a positive
+  match with the session's exit. `provider auto|mullvad|pool`,
+  `config pool clear`. The real IP and ISP are stored only as a keyed hash.
 - Windows (WireGuard for Windows service) and Debian (`wg-quick@` systemd unit).

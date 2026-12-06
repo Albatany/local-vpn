@@ -70,7 +70,31 @@ UX findings from this run, fixed with tests watched failing first:
   (`TestConfigImportAcceptsMullvadZip`) and accepts `--dry-run`, which was
   unreachable from the CLI before (`TestConfigImportDryRunValidatesUnelevated`).
 
-## Simulated (automated, `go test ./...`: 62 pass, 0 fail, 3 opt-in tests skipped)
+## Real (Proton VPN Free, one free server)
+
+The real `georotate` CLI (amd64), elevated, real `%ProgramData%\georotate`,
+the maintainer's real Proton VPN Free config (`NL-FREE#223`), a local
+dead-man switch (180 s; not needed), and network snapshots before and after
+(identical). A probe tried TCP to 1.1.1.1:443 every 250 ms.
+
+| Test | Result |
+|---|---|
+| `config import --dry-run`, `config import` of the real Proton folder | Pass. `NL-FREE#223 · ≈ Rotterdam, NL · 185.132.133.79:51820`; keys saved administrator-only |
+| `config show`, `doctor` | Pass. `provider auto · in use: pool`; `Exit nodes: pool · 1 server(s)`; all checks green |
+| `nodes --center Amsterdam --radius 500` elevated | Pass. 1 node, 57 km, 185 ms |
+| `start --center Amsterdam --radius 500` | **Pass: the IP changed.** Handshake 1.0–2.2 s; exit 185.132.133.110 (Naaldwijk, NL), verified as not the real IP. The exit IP differs from the endpoint IP |
+| `verify` (elevated) | **Pass.** IPv4 = the session's exit; IPv6 blocked (no IPv6 egress); DNS: 6 resolvers, all WorldStream B.V., the exit's organization (H10 holds for this server) |
+| `rotate` with one server | Correct: "Kept NL-FREE#223: there is no other exit node" |
+| **Kill switch, peer removed** (`wg set georotate peer … remove`) | **Pass. 0 of 11 connections got out.** |
+| `stop`, `restore`, `status` | Pass. Normal connection back (11 of 11); nothing left over |
+
+Findings fixed with tests watched failing first: the exit check right after
+the handshake failed once, so no exit was recorded. It now retries
+(`TestStartPoolRetriesExitCheck`), and an elevated `verify` adopts a missing
+exit only when it is provably not the real IP
+(`TestVerifyPoolAdoptsExitWhenMissing`).
+
+## Simulated (automated, `go test ./...`: 82 pass, 0 fail, 3 opt-in tests skipped)
 
 | Area | Tests |
 |---|---|
@@ -105,13 +129,16 @@ above).
 | Test | What happened | Status |
 |---|---|---|
 | First elevated run of `TestRealWindowsInertTunnel` | `secureDir` panicked: `windows.ACLFromEntries(nil, nil)` dereferences the NULL ACL that `SetEntriesInAcl` returns for zero entries. Every elevated command (`start`, `rotate`, `stop`, `restore`) would have crashed on Windows. No network change had happened yet | Fixed: the empty DACL now comes from SDDL `D:` (never nil). Regression test `TestInheritOnlyDACLResetsToInheritedACEs` watched failing, then passing; the real test then passed |
+| First Proton kill-switch probe: endpoint repointed to 192.0.2.1 | 23 of 23 connections succeeded. **Invalid test, not a leak**: WireGuard roaming restores a peer's endpoint from the next authenticated packet. On the rerun the endpoint read back as the real server 140 ms after the change, and the probe again succeeded through the tunnel | Replaced by removing the peer: 0 of 11 got out (see above) |
+| First Proton `start`: exit check | "could not reach the check service" right after the handshake; no exit recorded, so `verify` said unverified | Fixed: retry + elevated adoption (see above); the rerun verified the exit at connect |
 
 ## Not yet possible
 
 | Test | Blocker |
 |---|---|
-| Actual public IP change, exit-node connectivity, session persistence, manual and auto rotation, rotation downtime, kill switch while connected and during a peer swap, DNS/IPv6 leak while connected, network recovery, unexpected termination | The Mullvad account on the dev machine has no paid time (a config is imported; relays do not complete the handshake) |
-| Hypotheses H2, H3, H5 (spec §7): WFP kill-switch filters surviving peer changes, 10.64.0.1 pre-handshake, watcher surviving terminal close. (H1 and H4 passed on the harmless tunnel; H6 passed against real relays) | Same as above |
+| Pool rotation between real Proton servers: live private-key change on Windows (H8), Proton's single-device limit during a switch (H9), rotation downtime, auto mode on the pool | Only one Proton config (`NL-FREE#223`) is available; rotation needs two or more |
+| Everything through Mullvad (IP change, Mullvad rotation, H2/H3) | The Mullvad account has no paid time; the maintainer will not pay |
+| Watcher surviving terminal close (H5), session persistence across terminals | Needs an auto-mode session; planned with two or more Proton servers |
 | IPv6 leak test with a real IPv6 path | The dev network has no IPv6 egress, so only the "blocked" state can be observed here |
 | Debian real-network test | No Debian host, WSL or Docker on the dev machine. Covered by CI unit tests only |
 | Wi-Fi, public Wi-Fi, hotspot, network switching | Dev machine is on Ethernet |
