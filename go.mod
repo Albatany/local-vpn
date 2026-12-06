@@ -1,4 +1,4 @@
-module github.com/Albatany/georotate
+module github.com/Albatany/local-vpn
 
 go 1.26.0
 

@@ -53,6 +53,8 @@ final review, with what it costs if wrong. Generated from the execution ledger.
 - Final: Ruling: declined — watcher retrying after external service removal — bounded by backoff; now also ends via stale-session check — cost if wrong: low
 - Final: Ruling: declined — no dir fsync after rename — atomic rename meets spec — cost if wrong: last write may be lost on power loss
 - Final: Ruling: declined — Windows rename-over-open-file sharing violations — unconfirmed without a real run; watch in Task 13 — cost if wrong: occasional SaveState error
+- Publish: Ruling: module path is github.com/Albatany/local-vpn (the repository the maintainer created); the program, tunnel and service keep the name georotate — cost if wrong: `go install` would name the binary local-vpn, so the README documents `go build -o georotate`
+- Publish: Ruling: history converted from SHA-1 to SHA-256 with git fast-export/fast-import because the GitHub repository uses SHA-256; commits, authors, dates and messages are unchanged, but the short hashes in "Task completion" below refer to the original SHA-1 history — cost if wrong: those hashes cannot be looked up
 
 ## Final review fixes
 

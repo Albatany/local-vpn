@@ -1,6 +1,6 @@
 # georotate
 
-[![CI](https://github.com/Albatany/georotate/actions/workflows/ci.yml/badge.svg)](https://github.com/Albatany/georotate/actions/workflows/ci.yml)
+[![CI](https://github.com/Albatany/local-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/Albatany/local-vpn/actions/workflows/ci.yml)
 
 **Geographic IP rotation from the command line.** georotate routes all of your
 device's traffic through a real [Mullvad VPN](https://mullvad.net) WireGuard
@@ -102,7 +102,7 @@ Why a paid provider?
 ## Install
 
 1. Download the binary for your system from
-   [Releases](https://github.com/Albatany/georotate/releases), along with
+   [Releases](https://github.com/Albatany/local-vpn/releases), along with
    `SHA256SUMS`.
 2. Verify the checksum:
    ```powershell
@@ -119,7 +119,11 @@ Why a paid provider?
 4. Run `georotate doctor` to check the requirements.
 
 Building from source requires Go 1.26 or later:
-`go install github.com/Albatany/georotate@latest`
+```bash
+git clone https://github.com/Albatany/local-vpn.git
+cd local-vpn
+go build -trimpath -o georotate .    # use -o georotate.exe on Windows
+```
 
 ## Set up your Mullvad config
 

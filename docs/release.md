@@ -15,11 +15,13 @@ GEOROTATE_LIVE=1 go test -run Live -v .   # optional, read-only
 Update `CHANGELOG.md` (move items from "unreleased" to the version and date)
 and `docs/testing.md`.
 
-## 2. Create the GitHub repository and push (first time)
+## 2. Push to the GitHub repository (first time)
+
+The repository is `Albatany/local-vpn`. It uses the **SHA-256** object
+format, so a local clone must be SHA-256 too (`git clone` handles this).
 
 ```bash
-gh repo create Albatany/georotate --public --source . --remote origin \
-  --description "Geographic IP rotation CLI over Mullvad WireGuard"
+git remote add origin https://github.com/Albatany/local-vpn.git
 git push -u origin main
 ```
 
