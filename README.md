@@ -128,13 +128,18 @@ go build -trimpath -o georotate .    # use -o georotate.exe on Windows
 ## Set up your Mullvad config
 
 1. Sign in at mullvad.net, then go to **Downloads → WireGuard configuration**.
-2. Generate a key and download a config for **any one** server. georotate
-   uses only the key and the tunnel address from it. That pair is valid on
-   every Mullvad relay.
-3. Import it in an elevated terminal (or with `sudo`):
+2. Generate a key and download a config for **any one** server, or the
+   `.zip` for a city or country. georotate uses only the key and the tunnel
+   address from it. That pair is valid on every Mullvad relay.
+3. Import it in an elevated terminal (or with `sudo`). `--dry-run` checks the
+   file first without saving anything and needs no elevation:
    ```
-   georotate config import mullvad-sg-sin.conf
+   georotate config import --dry-run mullvad_wireguard_windows_sg_sin.zip
+   georotate config import mullvad_wireguard_windows_sg_sin.zip
    ```
+   The Mullvad account needs paid time. Without it the connection fails at
+   the handshake, which looks the same as a blocked port: georotate reports
+   "no answer", names both causes and restores your connection.
 4. **Delete the downloaded file.** It contains your private key. georotate
    keeps its own copy, readable only by administrators/root.
 

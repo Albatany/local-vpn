@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -350,7 +352,10 @@ func (a *app) connect(s Settings, c Center) error {
 		SaveState(a.dir, State{})
 		a.ui.Step(StepFail, "Handshake", "no answer from "+pick.Relay.Hostname)
 		a.ui.Text("The tunnel was removed and your normal connection is back.",
-			"On restrictive Wi-Fi try another port: georotate start --port 53 (or --port 123)")
+			"Likely causes:",
+			"  · the network blocks the port: georotate start --port 53 (or --port 123)",
+			"  · the Mullvad account has no time left or this key was removed:",
+			"    check the account at mullvad.net, then import a new config")
 		return exitError{code: 1}
 	}
 	a.ui.Step(StepOK, "Handshake", fmt.Sprintf("%.1f s", a.now().Sub(t0).Seconds()))
@@ -832,10 +837,15 @@ func cmdConfig(a *app, args []string) error {
 	}
 	switch args[0] {
 	case "import":
-		if len(args) != 2 {
-			return usageError{"usage: georotate config import <file.conf>"}
+		fs := newFlags("config import")
+		fs.BoolVar(&a.dry, "dry-run", false, "")
+		if err := parseFlags(fs, args[1:]); err != nil {
+			return err
 		}
-		return configImport(a, args[1])
+		if fs.NArg() != 1 {
+			return usageError{"usage: georotate config import [--dry-run] <file.conf|file.zip>"}
+		}
+		return configImport(a, fs.Arg(0))
 	case "set":
 		if len(args) != 3 {
 			return usageError{"usage: georotate config set <key> <value>"}
@@ -880,13 +890,56 @@ func configShow(a *app) error {
 	return nil
 }
 
-func configImport(a *app, path string) error {
+// readConfFile reads a WireGuard config, or the first .conf inside a .zip
+// (Mullvad's download for several servers; they all share one key).
+func readConfFile(path string) ([]byte, error) {
+	const maxConf, maxZip = 64 << 10, 8 << 20
+	tooLarge := errors.New("file is too large to be a WireGuard config")
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() > maxZip {
+		return nil, tooLarge
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return usageError{err.Error()}
+		return nil, err
 	}
-	if len(data) > 64<<10 {
-		return usageError{"file is too large to be a WireGuard config"}
+	if !bytes.HasPrefix(data, []byte("PK\x03\x04")) {
+		if len(data) > maxConf {
+			return nil, tooLarge
+		}
+		return data, nil
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, fmt.Errorf("not a readable zip: %w", err)
+	}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".conf") || f.UncompressedSize64 > maxConf {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		b, err := io.ReadAll(io.LimitReader(rc, maxConf+1)) // the header size can lie
+		rc.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= maxConf {
+			return b, nil
+		}
+	}
+	return nil, errors.New("the zip contains no WireGuard .conf file")
+}
+
+func configImport(a *app, path string) error {
+	data, err := readConfFile(path)
+	if err != nil {
+		return usageError{err.Error()}
 	}
 	release, err := a.begin()
 	if err != nil {

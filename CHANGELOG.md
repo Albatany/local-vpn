@@ -21,4 +21,6 @@ adheres to [Semantic Versioning](https://semver.org/).
   backoff and a degraded state instead of aggressive switching.
 - `doctor`, `nodes`, `status`, `config import|set|show`, interactive menu,
   `--dry-run` for every network-changing command.
+- `config import` accepts Mullvad's `.zip` download and `--dry-run`
+  (validates without elevation, saves nothing).
 - Windows (WireGuard for Windows service) and Debian (`wg-quick@` systemd unit).

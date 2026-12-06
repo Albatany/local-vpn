@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ type fakePlatform struct {
 	dir       string
 	upErr     error // simulate a failing tunnel start (e.g. a PostUp error)
 	downErr   error // simulate a stuck tunnel service
+	noHS      bool  // the exit node never answers (blocked port, expired account)
 }
 
 func (f *fakePlatform) record(c string) { f.mu.Lock(); f.calls = append(f.calls, c); f.mu.Unlock() }
@@ -45,7 +47,7 @@ func (f *fakePlatform) platform() Platform {
 			if err != nil {
 				return err
 			}
-			if m := peerKeyRe.FindSubmatch(data); m != nil {
+			if m := peerKeyRe.FindSubmatch(data); m != nil && !f.noHS {
 				f.hs[string(m[1])] = time.Now().Unix() + 1
 			}
 			f.running = true
@@ -142,6 +144,89 @@ func TestStartValidationBeforeElevation(t *testing.T) {
 	}
 	if len(fp.calls) != 0 {
 		t.Errorf("platform touched without elevation: %v", fp.calls)
+	}
+}
+
+// Found by the real Mullvad run: an account without paid time fails exactly
+// like a blocked port (no handshake), so the hint must name both causes.
+func TestStartHandshakeFailureNamesLikelyCauses(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.noHS = true
+	if code := run([]string{"start", "--center", "Singapore", "--radius", "50"}, a); code != 1 {
+		t.Fatalf("exit %d: %s", code, out())
+	}
+	o := out()
+	for _, want := range []string{"no answer", "--port 53", "account", "mullvad.net"} {
+		if !strings.Contains(o, want) {
+			t.Errorf("missing %q in:\n%s", want, o)
+		}
+	}
+	if fp.running {
+		t.Error("the tunnel must be removed after a failed handshake")
+	}
+	if st, _ := LoadState(a.dir); st.Active {
+		t.Error("the session must not stay active")
+	}
+}
+
+// Found with the real Mullvad download: the account page hands out a .zip of
+// per-server configs (all with the same key), so import takes it as-is.
+func TestConfigImportAcceptsMullvadZip(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	conf, err := os.ReadFile("testdata/mullvad_sample.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkzip := func(name string, files map[string][]byte) string {
+		p := filepath.Join(t.TempDir(), name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		for n, b := range files {
+			w, _ := zw.Create(n)
+			w.Write(b)
+		}
+		zw.Close()
+		f.Close()
+		return p
+	}
+	idPath := filepath.Join(a.dir, "secret", "identity.conf")
+	os.Remove(idPath)
+
+	ok := mkzip("mullvad_wireguard_windows_sg_sin.zip", map[string][]byte{"sg-sin-wg-001.conf": conf})
+	if code := run([]string{"config", "import", ok}, a); code != 0 {
+		t.Fatalf("zip import: exit %d: %s", code, out())
+	}
+	data, err := os.ReadFile(idPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := ReadIdentity(data); err != nil || id.PrivateKey != privKey {
+		t.Errorf("identity from zip = %+v, %v", id, err)
+	}
+
+	empty := mkzip("empty.zip", map[string][]byte{"readme.txt": []byte("hi")})
+	if code := run([]string{"config", "import", empty}, a); code != 2 || !strings.Contains(out(), ".conf") {
+		t.Errorf("a zip without a .conf must be a usage error naming .conf (exit %d)", code)
+	}
+}
+
+// configImport had a dry-run branch the CLI could not reach. Validating a
+// config needs no elevation and must save nothing.
+func TestConfigImportDryRunValidatesUnelevated(t *testing.T) {
+	a, _, out := newTestApp(t, false) // not elevated
+	idPath := filepath.Join(a.dir, "secret", "identity.conf")
+	os.Remove(idPath)
+	if code := run([]string{"config", "import", "--dry-run", "testdata/mullvad_sample.conf"}, a); code != 0 {
+		t.Fatalf("exit %d: %s", code, out())
+	}
+	if o := out(); !strings.Contains(o, "valid") || !strings.Contains(o, "nothing was saved") {
+		t.Errorf("dry-run output: %q", o)
+	}
+	if _, err := os.Stat(idPath); !errors.Is(err, os.ErrNotExist) {
+		t.Error("dry-run must not save the identity")
 	}
 }
 

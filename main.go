@@ -131,8 +131,8 @@ func printHelp(w io.Writer) {
     doctor     Check requirements and leftovers
 
   Setup
-    config     show | import <file.conf> | set <key> <value>
-               georotate config import mullvad-sg.conf
+    config     show | import [--dry-run] <file.conf|file.zip> | set <key> <value>
+               georotate config import mullvad_wireguard_windows_sg_sin.zip
 
   Start flags
     --mode session|manual|auto|custom   (default session)
