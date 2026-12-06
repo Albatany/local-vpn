@@ -336,6 +336,9 @@ func (a *app) connect(s Settings, c Center) error {
 	if err := SaveState(a.dir, st); err != nil {
 		return err
 	}
+	if err := ensureWatcher(a); err != nil {
+		a.ui.Warn("could not start the background watcher: " + err.Error())
+	}
 	a.ui.Rule()
 	a.ui.Text(closingText(st)...)
 	return nil
@@ -446,6 +449,11 @@ func (a *app) rotate(reason string) error {
 		}
 		if pick.Relay.Hostname == st.Relay {
 			a.ui.Text("Kept " + st.Relay + ": there is no other exit node in this radius.")
+			if st.Settings.Mode == "auto" && !a.dry {
+				// Push the schedule so the watcher does not retry every poll.
+				st.NextRotation = a.now().Add(st.Settings.Interval.Duration)
+				return SaveState(a.dir, st)
+			}
 			return nil
 		}
 		a.ui.Step(StepOK, "Selected", fmt.Sprintf("%s · %s · %s", pick.Relay.Hostname, pick.Relay.City, fmtKM(pick.DistanceKM)))
@@ -560,8 +568,11 @@ func cmdStatus(a *app, args []string) error {
 	if st.Settings.Mode == "auto" {
 		auto = "On · every " + shortDur(st.Settings.Interval.Duration)
 		next = "in " + shortDur(max(0, st.NextRotation.Sub(now)).Round(time.Second))
-		if st.Paused {
+		switch {
+		case st.Paused:
 			auto, next = "Paused", "paused · georotate resume"
+		case !watcherAlive(a.dir):
+			auto, next = "Stopped", "watcher not running · georotate resume"
 		}
 	}
 	a.ui.Row("Auto rotation", auto, "")

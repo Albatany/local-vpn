@@ -66,9 +66,12 @@ func run(args []string, a *app) int {
 	commands := map[string]func(*app, []string) error{
 		"start": cmdStart, "rotate": cmdRotate, "status": cmdStatus, "nodes": cmdNodes,
 		"config": cmdConfig, "verify": cmdVerify, "stop": cmdStop, "restore": cmdRestore, "doctor": cmdDoctor,
+		"pause": cmdPause, "resume": cmdResume,
 	}
 	var err error
 	switch cmd := args[0]; cmd {
+	case "__watch":
+		return runWatcher(a)
 	case "help", "-h", "--help":
 		printHelp(a.ui.out)
 	case "version", "--version":
