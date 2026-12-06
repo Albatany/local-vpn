@@ -29,6 +29,8 @@ type fakePlatform struct {
 	upErr     error // simulate a failing tunnel start (e.g. a PostUp error)
 	downErr   error // simulate a stuck tunnel service
 	noHS      bool  // the exit node never answers (blocked port, expired account)
+	wgCalls   []string
+	keyFileOK bool // every private-key file named in a wg call existed and held a key
 }
 
 func (f *fakePlatform) record(c string) { f.mu.Lock(); f.calls = append(f.calls, c); f.mu.Unlock() }
@@ -85,8 +87,18 @@ func (f *fakePlatform) wg(name string, args ...string) (string, error) {
 		}
 		return b.String(), nil
 	}
-	if len(args) > 5 && args[0] == "set" && args[4] == "endpoint" {
-		f.lastAdded = args[3]
+	f.wgCalls = append(f.wgCalls, joined)
+	for i, a := range args {
+		switch {
+		case a == "endpoint" && i > 0:
+			f.lastAdded = args[i-1]
+			if args[2] == "private-key" && !f.noHS { // pool switch: the new peer answers
+				f.hs[args[i-1]] = time.Now().Unix() + 1
+			}
+		case a == "private-key" && i+1 < len(args):
+			b, err := os.ReadFile(args[i+1])
+			f.keyFileOK = err == nil && validKey(strings.TrimSpace(string(b)))
+		}
 	}
 	return "", nil
 }
@@ -421,6 +433,80 @@ func TestPoolSessionGuards(t *testing.T) {
 	}
 	if es, _ := LoadPool(a.dir); len(es) == 0 {
 		t.Error("the pool was cleared during a session")
+	}
+}
+
+// poolEntry2 is a second Proton server; edit can change more fields.
+func poolEntry2(t *testing.T, edit func(string) string) PoolEntry {
+	t.Helper()
+	e, _, _, err := ParsePoolConf(protonConf(t, func(s string) string {
+		s = strings.Replace(s, protonPeer, protonPeer2, 1)
+		s = strings.Replace(s, "# NL-FREE#223", "# NL-FREE#224", 1)
+		s = strings.Replace(s, "185.132.133.79", "185.132.133.80", 1)
+		if edit != nil {
+			s = edit(s)
+		}
+		return s
+	}), "nl2.conf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestRotatePoolSwitchesKeyAndPeer(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	savePoolFixture(t, a, poolEntry2(t, nil))
+	if code := run([]string{"start", "--mode", "manual", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("start: exit %d: %s", code, out())
+	}
+	st0, _ := LoadState(a.dir)
+	fp.wgCalls = nil
+	if code := run([]string{"rotate"}, a); code != 0 {
+		t.Fatalf("rotate: exit %d: %s", code, out())
+	}
+	st1, _ := LoadState(a.dir)
+	if st1.RelayKey == st0.RelayKey || st1.Relay == st0.Relay || st1.ExitIP == "" {
+		t.Errorf("rotation did not move: %s -> %s (exit %q)", st0.Relay, st1.Relay, st1.ExitIP)
+	}
+	switched := false
+	for _, c := range fp.wgCalls {
+		if strings.HasPrefix(c, "set georotate private-key ") && strings.Contains(c, "peer "+st0.RelayKey+" remove peer "+st1.RelayKey+" endpoint ") {
+			switched = true
+		}
+	}
+	if !switched || !fp.keyFileOK {
+		t.Errorf("no single key+peer switch with a real key file: %v (key file ok=%v)", fp.wgCalls, fp.keyFileOK)
+	}
+	if conf, _ := os.ReadFile(filepath.Join(a.dir, "secret", TunnelName+".conf")); !strings.Contains(string(conf), "PublicKey = "+st1.RelayKey) {
+		t.Error("the tunnel config must follow the new node (a restart lands there)")
+	}
+	// Review focus 4: temporary private-key files never stay behind.
+	ents, _ := os.ReadDir(filepath.Join(a.dir, "secret"))
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".key-") {
+			t.Errorf("temporary key file left: %s", e.Name())
+		}
+	}
+}
+
+func TestRotatePoolSkipsDifferentAddress(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	savePoolFixture(t, a, poolEntry2(t, func(s string) string { return strings.Replace(s, "10.2.0.2/32", "10.2.0.3/32", 1) }))
+	if code := run([]string{"start", "--mode", "manual", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("start: exit %d: %s", code, out())
+	}
+	st0, _ := LoadState(a.dir)
+	fp.wgCalls = nil
+	code := run([]string{"rotate"}, a)
+	st1, _ := LoadState(a.dir)
+	if code != 0 || st1.RelayKey != st0.RelayKey {
+		t.Errorf("exit %d; relay %s -> %s: a different tunnel address cannot be switched live", code, st0.Relay, st1.Relay)
+	}
+	for _, c := range fp.wgCalls {
+		if strings.Contains(c, "private-key") {
+			t.Errorf("unexpected switch: %s", c)
+		}
 	}
 }
 

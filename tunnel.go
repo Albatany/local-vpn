@@ -157,3 +157,31 @@ func newCmd(name string, args ...string) *exec.Cmd {
 	hideWindow(cmd)
 	return cmd
 }
+
+// SwitchPeer moves a pool session to next in one wg set: next's private key,
+// the old peer removed and next added on the full routes (pool entries have
+// their own keys, and a second simultaneous session may break a provider's
+// one-device limit, so there is no pre-handshake). The interface, routes, DNS
+// and kill switch stay, so traffic in between goes nowhere, never outside.
+// Without a handshake the reverse command restores the old key and peer.
+func (t *Tunnel) SwitchPeer(old Relay, oldKeyFile string, next Relay, nextKeyFile, allowed string) error {
+	if old.PublicKey == next.PublicKey {
+		return errors.New("already connected to this exit node")
+	}
+	set := func(keyFile string, from, to Relay) error {
+		_, err := t.wg("set", TunnelName, "private-key", keyFile, "peer", from.PublicKey, "remove",
+			"peer", to.PublicKey, "endpoint", fmt.Sprintf("%s:%d", to.IPv4, to.Port), "allowed-ips", allowed, "persistent-keepalive", "25")
+		return err
+	}
+	start := t.Now().Truncate(time.Second)
+	if err := set(nextKeyFile, old, next); err != nil {
+		return err
+	}
+	if err := t.WaitHandshake(next.PublicKey, start.Add(-time.Second)); err != nil {
+		if rerr := set(oldKeyFile, next, old); rerr != nil {
+			return fmt.Errorf("%w; restoring the previous exit node also failed: %v", err, rerr)
+		}
+		return err
+	}
+	return nil
+}

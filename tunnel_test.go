@@ -86,3 +86,51 @@ func TestHostPlatformFullyWired(t *testing.T) {
 		}
 	}
 }
+
+// Review focus 3: a pool switch changes key and peer in one command, and a
+// switch without a handshake restores the old key and peer the same way.
+func TestSwitchPeerOrderAndRollback(t *testing.T) {
+	var calls []string
+	hs := map[string]int64{}
+	run := func(name string, args ...string) (string, error) {
+		j := strings.Join(args, " ")
+		calls = append(calls, j)
+		if j == "show georotate latest-handshakes" {
+			var b strings.Builder
+			for k, v := range hs {
+				fmt.Fprintf(&b, "%s\t%d\n", k, v)
+			}
+			return b.String(), nil
+		}
+		return "", nil
+	}
+	now := time.Unix(1_800_000_000, 0)
+	tun := &Tunnel{Run: run, WG: "wg", Now: func() time.Time { return now }, Sleep: func(d time.Duration) { now = now.Add(d) },
+		Trigger: func(string) error { return nil }, HandshakeTimeout: 2 * time.Second}
+	old := Relay{Hostname: "NL-FREE#1", PublicKey: protonPeer, IPv4: "192.0.2.1", Port: 51820}
+	next := Relay{Hostname: "NL-FREE#2", PublicKey: protonPeer2, IPv4: "192.0.2.2", Port: 51821}
+	const allowed = "0.0.0.0/0,::/0"
+
+	hs[protonPeer2] = now.Unix() + 1
+	if err := tun.SwitchPeer(old, "old.key", next, "new.key", allowed); err != nil {
+		t.Fatal(err)
+	}
+	want := "set georotate private-key new.key peer " + protonPeer + " remove peer " + protonPeer2 +
+		" endpoint 192.0.2.2:51821 allowed-ips 0.0.0.0/0,::/0 persistent-keepalive 25"
+	if calls[0] != want {
+		t.Errorf("switch:\n got %q\nwant %q", calls[0], want)
+	}
+
+	calls, hs = nil, map[string]int64{}
+	if err := tun.SwitchPeer(old, "old.key", next, "new.key", allowed); !errors.Is(err, ErrHandshakeTimeout) {
+		t.Fatalf("err = %v, want ErrHandshakeTimeout", err)
+	}
+	back := "set georotate private-key old.key peer " + protonPeer2 + " remove peer " + protonPeer +
+		" endpoint 192.0.2.1:51820 allowed-ips 0.0.0.0/0,::/0 persistent-keepalive 25"
+	if calls[len(calls)-1] != back {
+		t.Errorf("rollback:\n got %q\nwant %q", calls[len(calls)-1], back)
+	}
+	if err := tun.SwitchPeer(old, "a", old, "b", allowed); err == nil {
+		t.Error("switching to the current node must be refused")
+	}
+}

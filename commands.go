@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -540,16 +541,24 @@ func (a *app) rotate(reason string) error {
 	if st.Failed == nil {
 		st.Failed = map[string]time.Time{}
 	}
-	relays, err := a.relays(false)
-	if err != nil {
-		return err
+	provider := st.Provider
+	if provider == "" {
+		provider = "mullvad"
 	}
-	id, err := a.identity()
+	src, err := a.loadSource(provider)
 	if err != nil {
 		return err
 	}
 	a.ui.Header("rotate")
-	cands := InRadius(relays.Relays, st.Center.Point, st.Settings.RadiusKM)
+	cands := InRadius(src.relays, st.Center.Point, st.Settings.RadiusKM)
+	if src.pool {
+		cur, ok := src.entries[st.RelayKey]
+		if !ok {
+			return errors.New("the current server is no longer in the pool; run georotate stop, then georotate start")
+		}
+		// Only entries with the same tunnel address can be switched live.
+		cands = slices.DeleteFunc(cands, func(c Candidate) bool { return src.entries[c.Relay.PublicKey].Address != cur.Address })
+	}
 	allowed := strings.ReplaceAll(AllowedIPs(st.Settings.KillSwitch, a.goos), " ", "")
 	attempts := 1
 	if st.Settings.EffectiveFailover() == "next" {
@@ -578,27 +587,43 @@ func (a *app) rotate(reason string) error {
 		a.ui.Step(StepOK, "Selected", fmt.Sprintf("%s · %s · %s", pick.Relay.Hostname, pick.Relay.City, fmtKM(pick.DistanceKM)))
 		if a.dry {
 			run := dryRunner(a.ui.out)
-			run(a.tun.WG, "set", TunnelName, "peer", pick.Relay.PublicKey, "endpoint", fmt.Sprintf("%s:%d", pick.Relay.IPv4, st.Settings.Port), "allowed-ips", relays.Gateway+"/32", "persistent-keepalive", "25")
-			a.ui.Text("  would send one DNS query to " + relays.Gateway + " to trigger the handshake")
+			if src.pool {
+				run(a.tun.WG, "set", TunnelName, "private-key", "(temporary key file)", "peer", st.RelayKey, "remove", "peer", pick.Relay.PublicKey,
+					"endpoint", fmt.Sprintf("%s:%d", pick.Relay.IPv4, pick.Relay.Port), "allowed-ips", allowed, "persistent-keepalive", "25")
+				return nil
+			}
+			run(a.tun.WG, "set", TunnelName, "peer", pick.Relay.PublicKey, "endpoint", fmt.Sprintf("%s:%d", pick.Relay.IPv4, st.Settings.Port), "allowed-ips", src.list.Gateway+"/32", "persistent-keepalive", "25")
+			a.ui.Text("  would send one DNS query to " + src.list.Gateway + " to trigger the handshake")
 			run(a.tun.WG, "set", TunnelName, "peer", pick.Relay.PublicKey, "allowed-ips", allowed)
 			run(a.tun.WG, "set", TunnelName, "peer", st.RelayKey, "remove")
 			return nil
 		}
-		conf := RenderConf(TunnelSpec{ID: id, DNS: relays.Gateway, Peer: pick.Relay, Port: st.Settings.Port,
-			KillSwitch: st.Settings.KillSwitch, AllowLAN: st.Settings.AllowLAN, GOOS: a.goos})
+		sp, err := src.spec(pick.Relay, st.Settings, a.goos, false)
+		if err != nil {
+			return err
+		}
+		conf := RenderConf(sp)
 		old, _ := os.ReadFile(a.plat.ConfPath())
 		if err := writeAtomic(a.plat.ConfPath(), []byte(conf), 0o600); err != nil {
 			return err
 		}
 		t0 := a.now()
-		err = a.tun.SwapPeer(st.RelayKey, pick.Relay, st.Settings.Port, relays.Gateway, allowed)
+		if src.pool {
+			err = a.switchPool(st, pick, src, allowed)
+		} else {
+			err = a.tun.SwapPeer(st.RelayKey, pick.Relay, st.Settings.Port, src.list.Gateway, allowed)
+		}
 		if err == nil {
 			a.ui.Step(StepOK, "Switched", fmt.Sprintf("handshake in %.1f s · previous node removed", a.now().Sub(t0).Seconds()))
 			now := a.now()
 			st.setRelay(pick)
 			st.RotatedAt, st.FailStreak, st.Degraded, st.NextRetry = now, 0, "", time.Time{}
-			st.ExitIP, st.VerifiedAt = "", time.Time{} // never show the previous exit as current
-			confirmed := a.verifyExit(&st, nil)
+			st.ExitIP, st.ExitOrg, st.VerifiedAt = "", "", time.Time{} // never show the previous exit as current
+			var key []byte
+			if src.pool {
+				key = a.readBaselineKey()
+			}
+			confirmed := a.verifyExit(&st, key)
 			if st.Settings.Mode == "auto" {
 				st.NextRotation = now.Add(st.Settings.Interval.Duration)
 			}
@@ -607,7 +632,7 @@ func (a *app) rotate(reason string) error {
 			}
 			a.ui.Rule()
 			if !confirmed {
-				return notConfirmed("mullvad")
+				return notConfirmed(provider)
 			}
 			a.ui.Text("Existing connections (downloads, calls) may have dropped:", "your public IP just changed.")
 			return nil
@@ -628,6 +653,48 @@ func (a *app) rotate(reason string) error {
 			return exitError{1, "rotation failed; your current exit node is unchanged"}
 		}
 	}
+}
+
+// switchPool runs the pool switch with both private keys in temporary files
+// inside the administrator-only folder, deleted on every path.
+func (a *app) switchPool(st State, pick Candidate, src *exitSource, allowed string) error {
+	old, ok := src.entries[st.RelayKey]
+	if !ok {
+		return errors.New("the current server is no longer in the pool")
+	}
+	oldFile, rmOld, err := a.keyFile(src.keys[old.PeerKey])
+	if err != nil {
+		return err
+	}
+	defer rmOld()
+	newFile, rmNew, err := a.keyFile(src.keys[pick.Relay.PublicKey])
+	if err != nil {
+		return err
+	}
+	defer rmNew()
+	return a.tun.SwitchPeer(old.Relay(), oldFile, pick.Relay, newFile, allowed)
+}
+
+func (a *app) keyFile(priv string) (string, func(), error) {
+	if !validKey(priv) {
+		return "", nil, errors.New("a pool private key is missing; import the configs again")
+	}
+	f, err := os.CreateTemp(a.plat.SecretDir(), ".key-*")
+	if err != nil {
+		return "", nil, err
+	}
+	name := f.Name()
+	rm := func() { os.Remove(name) }
+	if _, err := f.WriteString(priv + "\n"); err != nil {
+		f.Close()
+		rm()
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		rm()
+		return "", nil, err
+	}
+	return name, rm, nil
 }
 
 // ---- status ----------------------------------------------------------------
