@@ -303,9 +303,11 @@ There is no telemetry.
   but existing connections break when the IP changes.
 - Linux kill switch covers traffic from this machine (iptables `OUTPUT`).
   Containers or VMs that route through the host (`FORWARD`) are not covered.
-- **Real-network tests on Windows and Debian are still pending.** Automated
-  tests and CI pass; see [docs/testing.md](docs/testing.md) for exactly what
-  has and has not been tested.
+- **Not yet tested through a real Mullvad exit node** (IP change, kill switch,
+  rotation downtime), and not on a real Debian network. A real WireGuard
+  service test on Windows and CI on Linux pass; see
+  [docs/testing.md](docs/testing.md) for exactly what has and has not been
+  tested.
 
 ## Troubleshooting
 

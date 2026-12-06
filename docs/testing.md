@@ -10,7 +10,8 @@ assumed: if a test was not run, it is listed under **not yet possible**.
 - **Not yet possible**: blocked by missing infrastructure. The reason is given.
 
 Last updated: 2026-12-06 · version 0.1.0-dev · environment: Windows 11
-(amd64, Ethernet), Go 1.27.3 (windows/386 toolchain).
+(amd64, Ethernet), WireGuard for Windows 1.1.1 (wg.exe 1.0.20260223),
+Go 1.27.3 (windows/386 toolchain).
 
 ## Real (read-only: no network settings were changed)
 
@@ -25,7 +26,26 @@ Last updated: 2026-12-06 · version 0.1.0-dev · environment: Windows 11
 | Cross-compilation | windows/amd64, windows/arm64, linux/amd64, linux/arm64 all build (`CGO_ENABLED=0`). Binary size 7.9 MB |
 | Watcher resource use: real process, **simulated session** (auto mode, next rotation in 1 h, no tunnel) | Working set 10.0–10.2 MB. CPU 0 ms over 32 s (below the timer resolution). Exited by itself 3.9 s after the session was ended |
 
-## Simulated (automated, `go test ./...`: 58 pass, 0 fail, 2 opt-in live tests skipped)
+## Real (network-changing, harmless tunnel)
+
+`TestRealWindowsInertTunnel` (opt-in: `GEOROTATE_REAL_WINDOWS=1`, elevated)
+installs a real WireGuard tunnel service that routes only 192.0.2.0/24
+(TEST-NET-1) with no DNS and no default route, so it cannot carry or leak
+traffic. It ran with a local dead-man switch armed (removes the tunnel after
+5 minutes unless cancelled; it did not need to fire). Routes, DNS servers and
+adapters were snapshotted before and compared after: identical.
+
+| Test | Result |
+|---|---|
+| Folder security: take back a user-owned folder, `EnsureSecretDir`, `doctor` checks | Pass after a fix (see **Failed**). Folder and files owned by Administrators; secret folder and config file readable by SYSTEM and Administrators only |
+| `wireguard /installtunnelservice` from the secured config path | Pass. Service running in 2.4 s |
+| H4: `--persist session` gives a Manual start type | Pass |
+| H1: live `wg.exe set` / `show` on a running tunnel (add peer, widen allowed-ips, remove peer, read latest-handshakes) | Pass |
+| Failed rotation to an unreachable node | Pass. `ErrHandshakeTimeout` after 3 s; new peer removed, old peer unchanged |
+| Machine stays online with the tunnel up and after peer changes | Pass (TCP to 1.1.1.1:443 and DNS lookup) |
+| `restore` (real platform) | Pass. Service removed, no leftovers, session reset |
+
+## Simulated (automated, `go test ./...`: 59 pass, 0 fail, 3 opt-in tests skipped)
 
 | Area | Tests |
 |---|---|
@@ -40,27 +60,33 @@ Last updated: 2026-12-06 · version 0.1.0-dev · environment: Windows 11
 | Verification | `TestVerifyStatuses` (leak detection), `TestVerifyRunsChecksConcurrently`, `TestTriggerDNS`, `TestICMPChecksumRFC1071` |
 | Terminal | `TestStatusLayout`, `TestStepMarkersAndClean` (terminal-escape stripping), `TestMenu`, `TestNetworkLabel`, `TestWizardBasic`, `TestWizardKillSwitchOffNeedsConfirmation`, `TestInteractiveQuitsOnEOF` |
 
-| Review regressions | `TestWriteAtomicIgnoresPlantedTemp`, `TestRelayCacheIsRevalidated`, `TestParseRelaysDropsControlCharsInText`, `TestLoadRelaysDoesNotCreateDataDir`, `TestLockHeldReadOnlyProbe`, `TestChooseFallsBackWhenLatencyUnmeasurable`, `TestVerifyRejectsInvalidIP`, `TestVerifyConfigFailureIsNotNoLeak`, `TestStartNonMullvadExitIsNotStored`, `TestVerifyFailuresAreNotPasses`, `TestRestoreIncompleteOnFailure`, `TestFailedStartSweepsLeftovers`, `TestStartWarnsSingleNode`, `TestStaleSessionAfterReboot`, `TestHostPlatformFullyWired`, plus Windows-only `TestChildProcessesHaveNoConsoleWindow` and `TestWireGuardDirPrefersNativeProgramFiles` |
+| Review regressions | `TestWriteAtomicIgnoresPlantedTemp`, `TestRelayCacheIsRevalidated`, `TestParseRelaysDropsControlCharsInText`, `TestLoadRelaysDoesNotCreateDataDir`, `TestLockHeldReadOnlyProbe`, `TestChooseFallsBackWhenLatencyUnmeasurable`, `TestVerifyRejectsInvalidIP`, `TestVerifyConfigFailureIsNotNoLeak`, `TestStartNonMullvadExitIsNotStored`, `TestVerifyFailuresAreNotPasses`, `TestRestoreIncompleteOnFailure`, `TestFailedStartSweepsLeftovers`, `TestStartWarnsSingleNode`, `TestStaleSessionAfterReboot`, `TestHostPlatformFullyWired`, plus Windows-only `TestChildProcessesHaveNoConsoleWindow`, `TestWireGuardDirPrefersNativeProgramFiles` and `TestInheritOnlyDACLResetsToInheritedACEs` |
 
 Each regression test was watched failing before its fix.
 
 The race detector is not available on the local windows/386 toolchain. CI
 runs `go test -race` on Linux.
 
-Not covered by automated tests: the Windows ownership/ACL code (`secureDir`,
-which needs an elevated process) and the platform service glue. These are
-checked by `georotate doctor` and in the real Windows test.
+GitHub Actions ran the suite on `ubuntu-latest` (with `-race`),
+`windows-latest` and a `debian:stable` container: all passed. These are unit
+tests on real Linux, not real-network tests.
+
+The Windows ownership/ACL code and service glue need an elevated process, so
+the default suite does not reach them; `TestRealWindowsInertTunnel` does (see
+above).
 
 ## Failed
 
-None so far.
+| Test | What happened | Status |
+|---|---|---|
+| First elevated run of `TestRealWindowsInertTunnel` | `secureDir` panicked: `windows.ACLFromEntries(nil, nil)` dereferences the NULL ACL that `SetEntriesInAcl` returns for zero entries. Every elevated command (`start`, `rotate`, `stop`, `restore`) would have crashed on Windows. No network change had happened yet | Fixed: the empty DACL now comes from SDDL `D:` (never nil). Regression test `TestInheritOnlyDACLResetsToInheritedACEs` watched failing, then passing; the real test then passed |
 
 ## Not yet possible
 
 | Test | Blocker |
 |---|---|
-| Actual public IP change, exit-node connectivity, session persistence, manual and auto rotation, rotation downtime, kill switch, DNS/IPv6 leak while connected, network recovery, exit-node failure, unexpected termination | WireGuard for Windows is not installed on the dev machine, and no Mullvad account/config is available yet |
-| Hypotheses H1–H6 (spec §7): live `wg.exe set`, WFP filters surviving peer changes, 10.64.0.1 pre-handshake, manual start type, watcher surviving terminal close, raw ICMP as admin | Same as above |
+| Actual public IP change, exit-node connectivity, session persistence, manual and auto rotation, rotation downtime, kill switch, DNS/IPv6 leak while connected, network recovery, exit-node failure, unexpected termination | The Mullvad account on the dev machine has no paid time, and no Mullvad WireGuard config has been downloaded |
+| Hypotheses H2, H3, H5, H6 (spec §7): WFP kill-switch filters surviving peer changes, 10.64.0.1 pre-handshake, watcher surviving terminal close, raw ICMP as admin. (H1 and H4 passed on the harmless tunnel) | Same as above |
 | IPv6 leak test with a real IPv6 path | The dev network has no IPv6 egress, so only the "blocked" state can be observed here |
 | Debian real-network test | No Debian host, WSL or Docker on the dev machine. Covered by CI unit tests only |
 | Wi-Fi, public Wi-Fi, hotspot, network switching | Dev machine is on Ethernet |

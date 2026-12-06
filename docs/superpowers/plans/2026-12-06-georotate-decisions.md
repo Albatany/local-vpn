@@ -96,4 +96,5 @@ final review, with what it costs if wrong. Generated from the execution ledger.
 - Task 10: complete (commits 2d60490..47d511d, tests: go test ./... → ?   	github.com/Albatany/georotate/tools/gencities	[no test files])
 - Task 11: complete (commits 47d511d..8a87948, tests: go test ./... → ?   	github.com/Albatany/georotate/tools/gencities	[no test files])
 - Task 12: complete (commits 8a87948..0823a6a, tests: go test ./... → ?   	github.com/Albatany/georotate/tools/gencities	[no test files])
-- Task 13: not executed — needs WireGuard for Windows, a Mullvad config and approval for network-changing tests
+- Task 13: Ruling: without a paid Mullvad account, tested the Windows glue with a harmless tunnel (TEST-NET-1 routes only, no DNS, no default route) under a local dead-man switch — cost if wrong: H2/H3/H5/H6 and the kill switch remain untested until a Mullvad config exists
+- Task 13: partial — TestRealWindowsInertTunnel failed first (secureDir panic in windows.ACLFromEntries(nil, nil)), fixed with TestInheritOnlyDACLResetsToInheritedACEs RED→GREEN, then passed; suite 59/59, 3 opt-in skipped. Mullvad part waits for a paid account and a WireGuard config
