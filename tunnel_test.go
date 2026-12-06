@@ -117,8 +117,8 @@ func TestSwitchPeerOrderAndRollback(t *testing.T) {
 	}
 	want := "set georotate private-key new.key peer " + protonPeer + " remove peer " + protonPeer2 +
 		" endpoint 192.0.2.2:51821 allowed-ips 0.0.0.0/0,::/0 persistent-keepalive 25"
-	if calls[0] != want {
-		t.Errorf("switch:\n got %q\nwant %q", calls[0], want)
+	if sets := setCalls(calls); len(sets) == 0 || sets[0] != want {
+		t.Errorf("switch:\n got %q\nwant %q", sets, want)
 	}
 
 	calls, hs = nil, map[string]int64{}
@@ -132,5 +132,52 @@ func TestSwitchPeerOrderAndRollback(t *testing.T) {
 	}
 	if err := tun.SwitchPeer(old, "a", old, "b", allowed); err == nil {
 		t.Error("switching to the current node must be refused")
+	}
+}
+
+func setCalls(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.HasPrefix(c, "set ") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// Final review #3: a switch removes every other peer (a stray one left by a
+// killed process heals), and a failed rollback is not reported as "unchanged".
+func TestSwitchPeerRemovesStrayPeersAndReportsFailedRollback(t *testing.T) {
+	const stray = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+	var calls []string
+	failSet := 0
+	run := func(name string, args ...string) (string, error) {
+		j := strings.Join(args, " ")
+		calls = append(calls, j)
+		switch {
+		case j == "show georotate peers":
+			return protonPeer + "\n" + stray + "\n", nil
+		case j == "show georotate latest-handshakes":
+			return "", nil
+		case strings.HasPrefix(j, "set "):
+			failSet++
+			if failSet == 2 {
+				return "", errors.New("wg failed")
+			}
+		}
+		return "", nil
+	}
+	now := time.Unix(1_800_000_000, 0)
+	tun := &Tunnel{Run: run, WG: "wg", Now: func() time.Time { return now }, Sleep: func(d time.Duration) { now = now.Add(d) },
+		Trigger: func(string) error { return nil }, HandshakeTimeout: time.Second}
+	old := Relay{PublicKey: protonPeer, IPv4: "192.0.2.1", Port: 51820}
+	next := Relay{PublicKey: protonPeer2, IPv4: "192.0.2.2", Port: 51820}
+	err := tun.SwitchPeer(old, "old.key", next, "new.key", "0.0.0.0/0,::/0")
+	sets := setCalls(calls)
+	if len(sets) == 0 || !strings.Contains(sets[0], "peer "+protonPeer+" remove") || !strings.Contains(sets[0], "peer "+stray+" remove") {
+		t.Errorf("the switch must remove every other peer: %q", sets)
+	}
+	if errors.Is(err, ErrHandshakeTimeout) || !errors.Is(err, errRollbackFailed) {
+		t.Errorf("a failed rollback must be reported as such, got %v", err)
 	}
 }

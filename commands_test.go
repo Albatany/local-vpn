@@ -613,6 +613,100 @@ func TestVerifyPoolAdoptsExitWhenMissing(t *testing.T) {
 	}
 }
 
+// Final review #1: the interactive menu calls startWith directly.
+func TestStartWithEnforcesPoolFloor(t *testing.T) {
+	a, fp, _ := newTestApp(t, true)
+	savePoolFixture(t, a)
+	s := DefaultSettings()
+	s.Mode, s.Interval, s.Center, s.RadiusKM = "auto", Duration{30 * time.Second}, "Rotterdam", 100
+	err := a.startWith(s, Config{})
+	if err == nil || !strings.Contains(err.Error(), "5m") || slices.Contains(fp.calls, "Up") {
+		t.Errorf("auto 30s on the pool via the menu: err=%v calls=%v", err, fp.calls)
+	}
+}
+
+// Final review #2: the pool rule must not hide the other validation rules.
+func TestValidatePoolKeepsOtherRules(t *testing.T) {
+	s := DefaultSettings()
+	s.Provider, s.AllowLAN, s.KillSwitch = "pool", true, true
+	if err := s.Validate("windows"); err == nil || !strings.Contains(err.Error(), "--kill-switch off") {
+		t.Errorf("provider pool skipped the allow-lan rule: %v", err)
+	}
+}
+
+// Final review #3: leftover temporary key files (a killed process) are swept.
+func TestStopSweepsLeftoverKeyFiles(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	if code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("start: exit %d: %s", code, out())
+	}
+	stale := filepath.Join(a.dir, "secret", ".key-12345")
+	os.WriteFile(stale, []byte(protonPriv+"\n"), 0o600)
+	run([]string{"stop"}, a)
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Error("stop must remove leftover temporary key files")
+	}
+}
+
+// Final review #4: an exit in the user's own ISP is not accepted either.
+func TestStartPoolRefusesExitInRealISP(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++ // the ISP gave a new IP: the address differs, the organization does not
+		fmt.Fprintf(w, `{"ip":"203.0.113.%d","organization":"Home ISP","mullvad_exit_ip":false}`, n)
+	}))
+	t.Cleanup(srv.Close)
+	a.chk = Checker{Client: srv.Client(), Base: srv.URL, LeakURL: func(id, d string) string { return srv.URL + "/" + id }}
+	code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a)
+	if st, _ := LoadState(a.dir); code != 1 || st.ExitIP != "" {
+		t.Errorf("exit in the real ISP: exit %d, stored %q:\n%s", code, st.ExitIP, out())
+	}
+}
+
+// Final review #7: a different DNS server cannot be switched live either.
+func TestRotatePoolSkipsDifferentDNS(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a, poolEntry2(t, func(s string) string { return strings.Replace(s, "DNS = 10.2.0.1", "DNS = 10.2.0.9", 1) }))
+	if code := run([]string{"start", "--mode", "manual", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("start: exit %d: %s", code, out())
+	}
+	st0, _ := LoadState(a.dir)
+	run([]string{"rotate"}, a)
+	if st1, _ := LoadState(a.dir); st1.RelayKey != st0.RelayKey {
+		t.Errorf("switched to a server with another DNS: %s -> %s", st0.Relay, st1.Relay)
+	}
+}
+
+type failingTransport struct{}
+
+func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("blocked")
+}
+
+// Final review #8: Proton-only imports work without api.mullvad.net; doctor
+// does not flag the Mullvad relay cache for pool users.
+func TestPoolWorksWithoutMullvadAPI(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	os.Remove(filepath.Join(a.dir, "relays.json"))
+	a.http = &http.Client{Transport: failingTransport{}}
+	src := t.TempDir()
+	os.WriteFile(filepath.Join(src, "nl.conf"), protonConf(t, nil), 0o644)
+	if code := run([]string{"config", "import", src}, a); code != 0 {
+		t.Fatalf("import without the relay list: exit %d: %s", code, out())
+	}
+	if es, _ := LoadPool(a.dir); len(es) != 1 {
+		t.Errorf("pool = %d entries, want 1", len(es))
+	}
+	out()
+	run([]string{"doctor"}, a)
+	if o := out(); strings.Contains(o, "Relay list cache") {
+		t.Errorf("doctor checks the Mullvad relay cache for a pool user:\n%s", o)
+	}
+}
+
 func TestStartNoNodesInRadius(t *testing.T) {
 	a, fp, out := newTestApp(t, true)
 	if code := run([]string{"start", "--center", "-1.61,103.61", "--radius", "50"}, a); code != 3 {

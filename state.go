@@ -95,10 +95,8 @@ func (s Settings) Validate(goos string) error {
 		return fmt.Errorf("invalid port %d", s.Port)
 	case !oneOf(s.Provider, "", "auto", "mullvad", "pool"):
 		return fmt.Errorf("invalid provider %q: use auto, mullvad or pool", s.Provider)
-	case s.Provider == "pool":
-		if err := poolIntervalErr(s); err != nil {
-			return err
-		}
+	case s.Provider == "pool" && poolIntervalErr(s) != nil:
+		return poolIntervalErr(s)
 	case goos == "windows" && s.AllowLAN && s.KillSwitch:
 		return errors.New("on Windows, WireGuard's kill switch blocks all LAN traffic; to reach LAN devices use --allow-lan with --kill-switch off (weaker protection)")
 	}

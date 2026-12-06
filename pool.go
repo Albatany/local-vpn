@@ -46,8 +46,27 @@ func (e PoolEntry) valid() bool {
 	ep, err := netip.ParseAddr(e.Endpoint)
 	dns, err2 := netip.ParseAddr(e.DNS)
 	return err == nil && ep.Is4() && err2 == nil && dns.Is4() && e.Port > 0 && e.Port < 65536 &&
-		validKey(e.PeerKey) && printable(e.Name) && printable(e.City) && printable(e.Country) && e.Address != "" &&
+		validKey(e.PeerKey) && printable(e.Name) && printable(e.City) && printable(e.Country) && validPoolAddress(e.Address) &&
 		e.Point.Lat >= -90 && e.Point.Lat <= 90 && e.Point.Lon >= -180 && e.Point.Lon <= 180
+}
+
+// validPoolAddress: canonical prefixes, exactly one IPv4 /32 (it is written
+// into the tunnel config, so a stray newline could become a PostUp line).
+func validPoolAddress(v string) bool {
+	v4 := 0
+	for _, a := range strings.Split(v, ",") {
+		p, err := netip.ParsePrefix(a)
+		if err != nil || p.String() != a {
+			return false
+		}
+		if p.Addr().Is4() {
+			if p.Bits() != 32 {
+				return false
+			}
+			v4++
+		}
+	}
+	return v4 == 1
 }
 
 // ParsePoolConf validates a downloaded WireGuard config (a trust boundary)

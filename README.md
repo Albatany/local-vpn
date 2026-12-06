@@ -161,6 +161,10 @@ georotate rejects configs that could leak: hostname endpoints (resolved
 outside the tunnel), split tunnels, and configs without DNS. Free servers can
 be busy; if a handshake fails, try again or rotate.
 
+Disconnect any other VPN app (the Proton or Mullvad app) before
+`georotate start`: georotate records your normal connection just before it
+connects, so it can tell a leak from the tunnel.
+
 ## Set up your Mullvad config
 
 1. Sign in at mullvad.net, then go to **Downloads → WireGuard configuration**.

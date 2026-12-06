@@ -33,7 +33,10 @@ func dryRunner(w io.Writer) Runner {
 	}
 }
 
-var ErrHandshakeTimeout = errors.New("no handshake with the new exit node")
+var (
+	ErrHandshakeTimeout = errors.New("no handshake with the new exit node")
+	errRollbackFailed   = errors.New("the previous exit node could not be restored")
+)
 
 // Tunnel controls the live WireGuard interface through wg(8).
 type Tunnel struct {
@@ -168,18 +171,34 @@ func (t *Tunnel) SwitchPeer(old Relay, oldKeyFile string, next Relay, nextKeyFil
 	if old.PublicKey == next.PublicKey {
 		return errors.New("already connected to this exit node")
 	}
-	set := func(keyFile string, from, to Relay) error {
-		_, err := t.wg("set", TunnelName, "private-key", keyFile, "peer", from.PublicKey, "remove",
-			"peer", to.PublicKey, "endpoint", fmt.Sprintf("%s:%d", to.IPv4, to.Port), "allowed-ips", allowed, "persistent-keepalive", "25")
+	// Every other peer goes, so a stray one (left by a killed process) heals.
+	others := []string{old.PublicKey}
+	if out, err := t.wg("show", TunnelName, "peers"); err == nil {
+		for _, p := range strings.Fields(out) {
+			if p != old.PublicKey {
+				others = append(others, p)
+			}
+		}
+	}
+	set := func(keyFile string, keep Relay, remove []string) error {
+		args := []string{"set", TunnelName, "private-key", keyFile}
+		for _, p := range remove {
+			if p != keep.PublicKey {
+				args = append(args, "peer", p, "remove")
+			}
+		}
+		args = append(args, "peer", keep.PublicKey, "endpoint", fmt.Sprintf("%s:%d", keep.IPv4, keep.Port),
+			"allowed-ips", allowed, "persistent-keepalive", "25")
+		_, err := t.wg(args...)
 		return err
 	}
 	start := t.Now().Truncate(time.Second)
-	if err := set(nextKeyFile, old, next); err != nil {
+	if err := set(nextKeyFile, next, others); err != nil {
 		return err
 	}
 	if err := t.WaitHandshake(next.PublicKey, start.Add(-time.Second)); err != nil {
-		if rerr := set(oldKeyFile, next, old); rerr != nil {
-			return fmt.Errorf("%w; restoring the previous exit node also failed: %v", err, rerr)
+		if rerr := set(oldKeyFile, old, append(others, next.PublicKey)); rerr != nil {
+			return fmt.Errorf("%w (%v); the new node did not answer either", errRollbackFailed, rerr)
 		}
 		return err
 	}

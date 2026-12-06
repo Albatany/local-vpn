@@ -144,6 +144,13 @@ func TestPoolStorageSplit(t *testing.T) {
 	if es, err := LoadPool(t.TempDir()); err != nil || len(es) != 0 {
 		t.Errorf("missing pool.json = %v, %v; want empty, nil", es, err)
 	}
+	// Final review #6: every field written into a tunnel config is re-checked.
+	bad := e
+	bad.Address = "10.2.0.2/32\nPostUp = calc.exe"
+	SavePool(dir, []PoolEntry{bad})
+	if _, err := LoadPool(dir); err == nil {
+		t.Error("an Address carrying a PostUp line must be refused")
+	}
 	os.WriteFile(filepath.Join(dir, "pool.json"), []byte(`[{"name":"x","endpoint":"evil.example","port":1}]`), 0o644)
 	if _, err := LoadPool(dir); err == nil {
 		t.Error("an invalid entry in pool.json must be refused")

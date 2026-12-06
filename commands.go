@@ -261,16 +261,16 @@ func cmdStart(a *app, args []string) error {
 	if err := s.Validate(a.goos); err != nil {
 		return usageError{err.Error()}
 	}
-	if a.providerFor(s) == "pool" {
-		if err := poolIntervalErr(s); err != nil {
-			return usageError{err.Error()}
-		}
-	}
 	return a.startWith(s, cfg)
 }
 
 // startWith connects with already-validated settings (CLI flags or the wizard).
 func (a *app) startWith(s Settings, cfg Config) error {
+	if a.providerFor(s) == "pool" {
+		if err := poolIntervalErr(s); err != nil {
+			return usageError{err.Error()}
+		}
+	}
 	release, err := a.begin()
 	if err != nil {
 		return err
@@ -478,6 +478,9 @@ func (a *app) verifyExit(st *State, key []byte) bool {
 		case macOf(key, info.IP) == st.RealIPMAC:
 			a.ui.Step(StepFail, "Verified", "the exit shows your real IP: traffic is NOT going through the tunnel")
 			return false
+		case st.RealOrgMAC != "" && macOf(key, clean(info.Organization)) == st.RealOrgMAC:
+			a.ui.Step(StepFail, "Verified", "the exit belongs to your own ISP: traffic is NOT confirmed to go through the tunnel")
+			return false
 		}
 		st.ExitIP, st.ExitOrg, st.ExitCity, st.ExitCountry, st.VerifiedAt = info.IP, clean(info.Organization), clean(info.City), clean(info.Country), a.now()
 		st.PushExitIP(info.IP)
@@ -561,7 +564,10 @@ func (a *app) rotate(reason string) error {
 			return errors.New("the current server is no longer in the pool; run georotate stop, then georotate start")
 		}
 		// Only entries with the same tunnel address can be switched live.
-		cands = slices.DeleteFunc(cands, func(c Candidate) bool { return src.entries[c.Relay.PublicKey].Address != cur.Address })
+		cands = slices.DeleteFunc(cands, func(c Candidate) bool {
+			e := src.entries[c.Relay.PublicKey]
+			return e.Address != cur.Address || e.DNS != cur.DNS
+		})
 	}
 	allowed := strings.ReplaceAll(AllowedIPs(st.Settings.KillSwitch, a.goos), " ", "")
 	attempts := 1
@@ -644,6 +650,11 @@ func (a *app) rotate(reason string) error {
 		if len(old) > 0 {
 			writeAtomic(a.plat.ConfPath(), old, 0o600) // a restart must land on the node still in use
 		}
+		if errors.Is(err, errRollbackFailed) {
+			st.Degraded = "the last rotation could not restore the previous node; run georotate restore"
+			SaveState(a.dir, st)
+			return exitError{1, "rotation failed and " + err.Error() + "; your traffic is blocked by the kill switch. Run: georotate restore"}
+		}
 		if !errors.Is(err, ErrHandshakeTimeout) {
 			if a.goos == "windows" && st.Settings.KillSwitch {
 				return fmt.Errorf("live exit-node change failed (%v). With the kill switch on, georotate will not restart the tunnel because that would briefly expose your real IP; your current exit node is unchanged", err)
@@ -662,6 +673,7 @@ func (a *app) rotate(reason string) error {
 // switchPool runs the pool switch with both private keys in temporary files
 // inside the administrator-only folder, deleted on every path.
 func (a *app) switchPool(st State, pick Candidate, src *exitSource, allowed string) error {
+	a.sweepKeyFiles()
 	old, ok := src.entries[st.RelayKey]
 	if !ok {
 		return errors.New("the current server is no longer in the pool")
@@ -677,6 +689,15 @@ func (a *app) switchPool(st State, pick Candidate, src *exitSource, allowed stri
 	}
 	defer rmNew()
 	return a.tun.SwitchPeer(old.Relay(), oldFile, pick.Relay, newFile, allowed)
+}
+
+// sweepKeyFiles removes temporary key files a killed process left behind.
+func (a *app) sweepKeyFiles() {
+	if m, err := filepath.Glob(filepath.Join(a.plat.SecretDir(), ".key-*")); err == nil {
+		for _, f := range m {
+			os.Remove(f)
+		}
+	}
 }
 
 func (a *app) keyFile(priv string) (string, func(), error) {
@@ -824,6 +845,7 @@ func cmdStop(a *app, args []string) error {
 		a.ui.Text("Dry run: would end the session and remove the georotate tunnel service.")
 		return nil
 	}
+	a.sweepKeyFiles()
 	st.Active = false
 	SaveState(a.dir, st) // lets a running watcher exit before the tunnel goes away
 	if err := a.plat.Down(a.tun.Run); err != nil {
@@ -856,6 +878,7 @@ func cmdRestore(a *app, args []string) error {
 			"the session. Other network settings are never touched.")
 		return nil
 	}
+	a.sweepKeyFiles()
 	if st, err := LoadState(a.dir); err == nil && st.Active {
 		st.Active = false
 		SaveState(a.dir, st)
@@ -1195,11 +1218,12 @@ func configImport(a *app, paths []string, city string) error {
 		return err
 	}
 	defer release()
-	relays, err := a.relays(false)
-	if err != nil {
-		return fmt.Errorf("the relay list is needed to tell Mullvad configs apart: %w", err)
+	isMullvad := func(string) bool { return false }
+	if relays, err := a.relays(false); err != nil {
+		a.ui.Warn("the Mullvad relay list is unavailable (" + err.Error() + "); every config goes to the pool")
+	} else {
+		isMullvad = func(k string) bool { _, ok := relays.ByKey(k); return ok }
 	}
-	isMullvad := func(k string) bool { _, ok := relays.ByKey(k); return ok }
 	var id *Identity
 	var dropped, added []string
 	var add []PoolEntry
@@ -1476,7 +1500,7 @@ func (a *app) verifyPool(st State, r Report) error {
 	// No exit recorded (the check failed at connect): adopt the current one only
 	// if it is provably not the real IP, the same rule as start (design §5.4).
 	adopted := false
-	if st.ExitIP == "" && real != nil && r.IPv4 != nil && !real(r.IPv4.IP) {
+	if st.ExitIP == "" && real != nil && r.IPv4 != nil && !real(r.IPv4.IP) && !real(clean(r.IPv4.Organization)) {
 		st.ExitIP, st.ExitOrg, st.ExitCity, st.ExitCountry = r.IPv4.IP, clean(r.IPv4.Organization), clean(r.IPv4.City), clean(r.IPv4.Country)
 		st.PushExitIP(r.IPv4.IP)
 		adopted = true
@@ -1580,7 +1604,7 @@ func cmdDoctor(a *app, args []string) error {
 		checks = append(checks, Check{Name: "Mullvad config", OK: statErr == nil, Detail: idDetail,
 			Fix: "download a WireGuard config from your Mullvad account, then: georotate config import <file.conf>"})
 	}
-	if l, err := readRelayCache(filepath.Join(a.dir, "relays.json")); err == nil {
+	if l, err := readRelayCache(filepath.Join(a.dir, "relays.json")); err == nil && a.providerFor(cfg.Defaults) != "pool" {
 		age := time.Since(l.Fetched)
 		checks = append(checks, Check{Name: "Relay list cache", OK: age < 7*24*time.Hour,
 			Detail: fmt.Sprintf("%d relays, %s old", len(l.Relays), shortDur(age.Round(time.Minute))), Fix: "georotate nodes --refresh"})
