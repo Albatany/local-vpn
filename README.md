@@ -129,6 +129,32 @@ Why not other free sources?
    - **Debian:** `sudo install -m 0755 georotate_0.1.0_linux_amd64 /usr/local/bin/georotate`
 4. Run `georotate doctor` to check the requirements.
 
+### Debian quick start (Proton VPN Free)
+
+```bash
+# 1. Requirements (skip openresolv if you use systemd-resolved; doctor tells you)
+sudo apt install wireguard-tools iptables openresolv curl
+
+# 2. Download, verify, install (use linux_arm64 on ARM laptops)
+cd ~/Downloads
+curl -fLO https://github.com/Albatany/local-vpn/releases/download/v0.1.0/georotate_0.1.0_linux_amd64
+curl -fLO https://github.com/Albatany/local-vpn/releases/download/v0.1.0/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+sudo install -m 0755 georotate_0.1.0_linux_amd64 /usr/local/bin/georotate
+
+# 3. Check, import your Proton configs (a folder of .conf files), connect
+sudo georotate doctor
+sudo georotate config import ~/Downloads/proton
+sudo georotate start --center Jambi --radius 500
+sudo georotate verify
+
+# If anything goes wrong
+sudo georotate restore          # manual fallback: sudo wg-quick down georotate
+```
+
+A free Proton account allows one device at a time: do not connect the same
+configs on two machines at once.
+
 Building from source requires Go 1.26 or later:
 ```bash
 git clone https://github.com/Albatany/local-vpn.git
