@@ -115,3 +115,41 @@ func TestExampleConfigValid(t *testing.T) {
 		t.Errorf("example differs from DefaultSettings():\n%+v\n%+v", c.Defaults, DefaultSettings())
 	}
 }
+
+// Review I1: a temp file planted next to the target must never be reused.
+func TestWriteAtomicIgnoresPlantedTemp(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "x.json")
+	os.WriteFile(p+".tmp", []byte("planted"), 0o644)
+	if err := writeAtomic(p, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "new" {
+		t.Errorf("target %q", b)
+	}
+	if b, err := os.ReadFile(p + ".tmp"); err != nil || string(b) != "planted" {
+		t.Errorf("planted temp file was reused: %q %v", b, err)
+	}
+}
+
+// Review I5: status runs unelevated and must still see a stopped watcher.
+func TestLockHeldReadOnlyProbe(t *testing.T) {
+	dir := t.TempDir()
+	if lockHeld(filepath.Join(dir, "missing", "w.lock")) {
+		t.Error("a missing lock file must mean not running")
+	}
+	ro := filepath.Join(dir, "ro.lock")
+	os.WriteFile(ro, nil, 0o444)
+	if lockHeld(ro) {
+		t.Error("an unheld read-only lock file must mean not running")
+	}
+	held := filepath.Join(dir, "held.lock")
+	rel, err := acquireLock(held, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	if !lockHeld(held) {
+		t.Error("a held lock must be detected")
+	}
+}

@@ -115,6 +115,11 @@ func Choose(cands []Candidate, ex Exclusions, o SelectOpts) (Candidate, []string
 	switch {
 	case o.Prefer == "latency" && o.Ping != nil:
 		measured := pingAll(pool, o.Ping)
+		if len(measured) == 0 {
+			// Nothing answered (e.g. pings travel through a dead relay during
+			// failover): unknown latency is not "above the limit".
+			return pool[o.Rand.IntN(len(pool))], append(notes, "latency could not be measured; picked at random"), nil
+		}
 		if o.MaxLatencyMS > 0 {
 			measured = slices.DeleteFunc(measured, func(c Candidate) bool { return c.LatencyMS > o.MaxLatencyMS })
 		}
@@ -125,12 +130,21 @@ func Choose(cands []Candidate, ex Exclusions, o SelectOpts) (Candidate, []string
 		top := measured[:min(3, len(measured))]
 		return top[o.Rand.IntN(len(top))], notes, nil
 	case o.MaxLatencyMS > 0 && o.Ping != nil:
+		answered := false
 		for _, i := range o.Rand.Perm(len(pool)) {
 			c := pool[i]
-			if ms, err := o.Ping(c.Relay.IPv4); err == nil && ms <= o.MaxLatencyMS {
+			ms, err := o.Ping(c.Relay.IPv4)
+			if err != nil {
+				continue
+			}
+			answered = true
+			if ms <= o.MaxLatencyMS {
 				c.LatencyMS = ms
 				return c, notes, nil
 			}
+		}
+		if !answered {
+			return pool[o.Rand.IntN(len(pool))], append(notes, "latency could not be measured; picked at random"), nil
 		}
 		return Candidate{}, notes, ErrLatency
 	default:

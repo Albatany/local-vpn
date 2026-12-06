@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,8 @@ type fakePlatform struct {
 	hs        map[string]int64
 	lastAdded string
 	dir       string
+	upErr     error // simulate a failing tunnel start (e.g. a PostUp error)
+	downErr   error // simulate a stuck tunnel service
 }
 
 func (f *fakePlatform) record(c string) { f.mu.Lock(); f.calls = append(f.calls, c); f.mu.Unlock() }
@@ -35,6 +38,9 @@ func (f *fakePlatform) platform() Platform {
 	return Platform{
 		Up: func(run Runner, path, persist string) error {
 			f.record("Up")
+			if f.upErr != nil {
+				return f.upErr
+			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return err
@@ -45,7 +51,14 @@ func (f *fakePlatform) platform() Platform {
 			f.running = true
 			return nil
 		},
-		Down:            func(Runner) error { f.record("Down"); f.running = false; return nil },
+		Down: func(Runner) error {
+			f.record("Down")
+			if f.downErr != nil {
+				return f.downErr
+			}
+			f.running = false
+			return nil
+		},
 		State:           func() (bool, bool, error) { return f.running, f.running, nil },
 		Elevated:        func() bool { return f.elevated },
 		Spawn:           func(...string) error { f.record("Spawn"); return nil },
@@ -55,6 +68,7 @@ func (f *fakePlatform) platform() Platform {
 		ConfPath:        func() string { return conf },
 		SecretDir:       func() string { return filepath.Join(f.dir, "secret") },
 		EnsureSecretDir: func() error { return os.MkdirAll(filepath.Join(f.dir, "secret"), 0o700) },
+		EnsureDataDir:   func() error { return os.MkdirAll(f.dir, 0o755) },
 		Doctor:          func() []Check { return nil },
 	}
 }
@@ -237,5 +251,95 @@ func TestNetworkLabel(t *testing.T) {
 		if got := networkLabel(in[0], in[1]); got != want {
 			t.Errorf("networkLabel(%q, %q) = %q, want %q", in[0], in[1], got, want)
 		}
+	}
+}
+
+// Review I2: a non-Mullvad exit is never stored (it is likely the real IP)
+// and never reported as an active, protected connection.
+func TestStartNonMullvadExitIsNotStored(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	a.chk = checkerOn(checkServer(t, map[string]string{"/json": `{"ip":"203.0.113.77","city":"Jambi","country":"Indonesia","mullvad_exit_ip":false}`}))
+	code := run([]string{"start", "--center", "-1.61,103.61"}, a)
+	o := out()
+	if code == 0 || strings.Contains(o, "Connection active") {
+		t.Errorf("non-Mullvad exit reported as success (exit %d):\n%s", code, o)
+	}
+	st, _ := LoadState(a.dir)
+	if st.ExitIP == "203.0.113.77" || slices.Contains(st.RecentIPs, "203.0.113.77") {
+		t.Errorf("possible real IP stored: %+v", st)
+	}
+}
+
+// Review I3: a DNS test that could not run is not "all checks passed", and a
+// failed IPv4 check does not refresh the verified exit.
+func TestVerifyFailuresAreNotPasses(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.running = true
+	t0 := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	SaveState(a.dir, State{Active: true, Relay: "sg-sin-wg-001", ExitIP: "185.65.134.1", VerifiedAt: t0, Settings: DefaultSettings()})
+	a.chk = checkerOn(checkServer(t, map[string]string{
+		"/config":  `{"dns_leak_domain":"x","ipv4_url":"SRV/v4","ipv6_url":"SRV/v6"}`,
+		"/v4/json": `{"ip":"185.65.134.9","mullvad_exit_ip":true}`,
+	}))
+	if code := run([]string{"verify"}, a); code != 1 || strings.Contains(out(), "All checks passed") {
+		t.Errorf("DNS error treated as pass (exit %d)", code)
+	}
+	a.chk = checkerOn(checkServer(t, map[string]string{
+		"/config":  `{"dns_leak_domain":"x","ipv4_url":"SRV/v4","ipv6_url":"SRV/v6"}`,
+		"/v4/json": `{"ip":"203.0.113.77","mullvad_exit_ip":false}`,
+		"/dns/":    `[{"ip":"10.64.0.1","mullvad_dns":true}]`,
+	}))
+	SaveState(a.dir, State{Active: true, Relay: "sg-sin-wg-001", ExitIP: "185.65.134.1", VerifiedAt: t0, Settings: DefaultSettings()})
+	run([]string{"verify"}, a)
+	if st, _ := LoadState(a.dir); !st.VerifiedAt.Equal(t0) || st.ExitIP != "185.65.134.1" {
+		t.Errorf("failed check refreshed the verified exit: %v %s", st.VerifiedAt, st.ExitIP)
+	}
+}
+
+// Review I4: restore must not claim success when the tunnel could not be removed.
+func TestRestoreIncompleteOnFailure(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.running, fp.downErr = true, errors.New("service stuck")
+	code := run([]string{"restore"}, a)
+	o := out()
+	if code != 1 || !strings.Contains(o, "incomplete") || !strings.Contains(o, "wg-quick down") || strings.Contains(o, "Network restored") {
+		t.Errorf("exit %d:\n%s", code, o)
+	}
+}
+
+// Review I10: a failed tunnel start sweeps leftovers (a PostUp REJECT rule).
+func TestFailedStartSweepsLeftovers(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.upErr = errors.New("ip6tables: PostUp failed")
+	code := run([]string{"start", "--center", "-1.61,103.61"}, a)
+	if code != 1 || !slices.Contains(fp.calls, "Sweep") || !strings.Contains(out(), "georotate restore") {
+		t.Errorf("exit %d, calls %v", code, fp.calls)
+	}
+}
+
+// Review M1 (spec §5.4.6): warn when only one exit node is in the radius.
+func TestStartWarnsSingleNode(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	if code := run([]string{"start", "--mode", "auto", "--interval", "5m", "--center", "-6.2,106.8", "--radius", "10"}, a); code != 0 {
+		t.Fatal(out())
+	}
+	if o := out(); !strings.Contains(o, "only one exit node") || strings.Contains(o, "changes every") {
+		t.Errorf("single node not explained:\n%s", o)
+	}
+}
+
+// Review M3: after a reboot the session record is stale; commands say so.
+func TestStaleSessionAfterReboot(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.running = false
+	SaveState(a.dir, State{Active: true, Relay: "sg-sin-wg-001", RelayKey: sgKey, Center: Center{Point: Point{-1.61, 103.61}},
+		Settings: Settings{Mode: "auto", RadiusKM: 500, Interval: Duration{5 * time.Minute}, Prefer: "random", Port: 51820, KillSwitch: true, Persist: "session"}})
+	if code := run([]string{"rotate"}, a); code != 1 || !strings.Contains(out(), "session ended") {
+		t.Errorf("rotate on a stale session: exit %d", code)
+	}
+	SaveState(a.dir, State{Active: true, Settings: Settings{Mode: "auto", Interval: Duration{5 * time.Minute}}})
+	run([]string{"resume"}, a)
+	if o := out(); !strings.Contains(o, "session ended") || slices.Contains(fp.calls, "Spawn") {
+		t.Errorf("resume on a stale session:\n%s %v", o, fp.calls)
 	}
 }

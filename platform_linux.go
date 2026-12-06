@@ -23,6 +23,7 @@ var host = Platform{
 	ConfPath:        func() string { return "/etc/wireguard/" + TunnelName + ".conf" },
 	SecretDir:       func() string { return filepath.Join(DataDir(), "secret") },
 	EnsureSecretDir: linuxEnsureSecretDir,
+	EnsureDataDir:   func() error { return os.MkdirAll(DataDir(), 0o755) },
 	Doctor:          linuxDoctor,
 }
 

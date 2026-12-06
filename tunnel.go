@@ -15,7 +15,7 @@ import (
 type Runner func(name string, args ...string) (string, error)
 
 func execRunner(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	out, err := newCmd(name, args...).CombinedOutput()
 	s := strings.TrimSpace(string(out))
 	if err != nil {
 		if s != "" {
@@ -145,5 +145,15 @@ type Platform struct {
 	ConfPath        func() string
 	SecretDir       func() string
 	EnsureSecretDir func() error
+	EnsureDataDir   func() error // create/secure the data dir; only called elevated
 	Doctor          func() []Check
+}
+
+// newCmd builds a child command; on Windows it is created without a console
+// window (the detached watcher has no console, so each wg.exe call would
+// otherwise flash a new window).
+func newCmd(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	hideWindow(cmd)
+	return cmd
 }

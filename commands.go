@@ -15,7 +15,19 @@ import (
 	"time"
 )
 
-var errNotConnected = errors.New("not connected; run: georotate start")
+var (
+	errNotConnected = errors.New("not connected; run: georotate start")
+	errSessionEnded = errors.New("the session ended (the tunnel is not running, e.g. after a reboot); run: georotate start")
+)
+
+// endStaleSession clears a session record whose tunnel is gone. The caller
+// holds the global lock (or is a dry run, which changes nothing).
+func (a *app) endStaleSession() error {
+	if !a.dry {
+		SaveState(a.dir, State{})
+	}
+	return errSessionEnded
+}
 
 // newFlags returns a FlagSet whose errors become usage errors (exit 2).
 func newFlags(name string) *flag.FlagSet {
@@ -43,8 +55,8 @@ func (a *app) begin() (func(), error) {
 		}
 		return nil, errors.New("this command changes network settings: run it with elevated rights (sudo)")
 	}
-	if err := os.MkdirAll(a.dir, 0o755); err != nil {
-		return nil, err
+	if err := a.plat.EnsureDataDir(); err != nil {
+		return nil, fmt.Errorf("data directory %s: %w", a.dir, err)
 	}
 	return acquireLock(filepath.Join(a.dir, "georotate.lock"), 30*time.Second)
 }
@@ -324,7 +336,12 @@ func (a *app) connect(s Settings, c Center) error {
 	}
 	t0 := a.now()
 	if err := a.plat.Up(a.tun.Run, a.plat.ConfPath(), s.Persist); err != nil {
+		// A partly applied start can leave a kill-switch rule behind (wg-quick
+		// does not run PreDown when a later PostUp fails), so sweep as well.
 		a.plat.Down(a.tun.Run)
+		a.plat.Sweep(a.tun.Run)
+		a.ui.Step(StepFail, "Tunnel", "could not start")
+		a.ui.Text("If you have no internet now, run: georotate restore")
 		return fmt.Errorf("could not start the tunnel: %w", err)
 	}
 	a.ui.Step(StepOK, "Tunnel", "up · persistence "+s.Persist)
@@ -340,7 +357,7 @@ func (a *app) connect(s Settings, c Center) error {
 	now := a.now()
 	st := State{Active: true, Settings: s, Center: c, ConnectedAt: now, RotatedAt: now, Failed: map[string]time.Time{}}
 	st.setRelay(pick)
-	a.verifyExit(&st)
+	mullvad := a.verifyExit(&st)
 	if s.Mode == "auto" {
 		st.NextRotation = now.Add(s.Interval.Duration)
 	}
@@ -351,8 +368,22 @@ func (a *app) connect(s Settings, c Center) error {
 		a.ui.Warn("could not start the background watcher: " + err.Error())
 	}
 	a.ui.Rule()
+	if !mullvad {
+		return notMullvad()
+	}
+	if len(cands) == 1 {
+		a.ui.Warn("only one exit node in this radius: rotation cannot change the IP")
+		a.ui.Text("Connection active on the only exit node in this radius.", "Widen --radius to allow rotation.")
+		return nil
+	}
 	a.ui.Text(closingText(st)...)
 	return nil
+}
+
+// notMullvad reports a tunnel whose traffic is not confirmed to leave through
+// Mullvad; the session stays so stop/restore/verify keep working.
+func notMullvad() error {
+	return exitError{1, "traffic is not confirmed to leave through Mullvad. Check with: georotate verify; undo with: georotate restore"}
 }
 
 func latencyNote(ms int) string {
@@ -368,20 +399,24 @@ func (st *State) setRelay(c Candidate) {
 	st.DistanceKM, st.LatencyMS = c.DistanceKM, c.LatencyMS
 }
 
-// verifyExit asks am.i.mullvad.net, through the tunnel, which IP the world sees.
-func (a *app) verifyExit(st *State) {
+// verifyExit asks am.i.mullvad.net, through the tunnel, which IP the world
+// sees. Only a confirmed Mullvad exit is stored: anything else may be the
+// user's real IP, which georotate never stores. It returns false only when the
+// check answered and the exit is not Mullvad (an unreachable check is a warning).
+func (a *app) verifyExit(st *State) bool {
 	info, err := a.chk.Detect(context.Background())
 	if err != nil {
-		a.ui.Step(StepWarn, "Verified", "could not reach the check service: "+err.Error())
-		return
+		a.ui.Step(StepWarn, "Verified", "could not reach the check service; run georotate verify later")
+		return true
+	}
+	if !info.MullvadExit {
+		a.ui.Step(StepFail, "Verified", "the exit is NOT reported as Mullvad")
+		return false
 	}
 	st.ExitIP, st.ExitCity, st.ExitCountry, st.VerifiedAt = info.IP, clean(info.City), clean(info.Country), a.now()
 	st.PushExitIP(info.IP)
-	if !info.MullvadExit {
-		a.ui.Step(StepWarn, "Verified", fmt.Sprintf("exit %s is NOT reported as Mullvad", info.IP))
-		return
-	}
 	a.ui.Step(StepOK, "Verified", fmt.Sprintf("exit %s · %s, %s · Mullvad", info.IP, st.ExitCity, st.ExitCountry))
+	return true
 }
 
 func closingText(st State) []string {
@@ -428,6 +463,9 @@ func (a *app) rotate(reason string) error {
 	}
 	if !st.Active {
 		return errNotConnected
+	}
+	if _, running, _ := a.plat.State(); !running {
+		return a.endStaleSession()
 	}
 	if st.Failed == nil {
 		st.Failed = map[string]time.Time{}
@@ -489,7 +527,8 @@ func (a *app) rotate(reason string) error {
 			now := a.now()
 			st.setRelay(pick)
 			st.RotatedAt, st.FailStreak, st.Degraded, st.NextRetry = now, 0, "", time.Time{}
-			a.verifyExit(&st)
+			st.ExitIP, st.VerifiedAt = "", time.Time{} // never show the previous exit as current
+			mullvad := a.verifyExit(&st)
 			if st.Settings.Mode == "auto" {
 				st.NextRotation = now.Add(st.Settings.Interval.Duration)
 			}
@@ -497,6 +536,9 @@ func (a *app) rotate(reason string) error {
 				return err
 			}
 			a.ui.Rule()
+			if !mullvad {
+				return notMullvad()
+			}
 			a.ui.Text("Existing connections (downloads, calls) may have dropped:", "your public IP just changed.")
 			return nil
 		}
@@ -667,18 +709,21 @@ func cmdRestore(a *app, args []string) error {
 		SaveState(a.dir, st)
 	}
 	if err := a.plat.Down(a.tun.Run); err != nil {
-		a.ui.Step(StepWarn, "Tunnel", "stop reported: "+err.Error())
-	} else {
-		a.ui.Step(StepOK, "Tunnel", "not running")
+		// The tunnel may still be up: leave its kill switch alone (sweeping it
+		// while the tunnel stays would only weaken protection) and say so.
+		a.ui.Step(StepFail, "Tunnel", "could not be removed: "+err.Error())
+		return a.restoreIncomplete()
 	}
+	a.ui.Step(StepOK, "Tunnel", "not running")
 	removed, err := a.plat.Sweep(a.tun.Run)
-	if err != nil {
-		a.ui.Step(StepWarn, "Leftovers", err.Error())
-	}
 	for _, r := range removed {
 		a.ui.Step(StepOK, "Removed", r)
 	}
-	if len(removed) == 0 && err == nil {
+	if err != nil {
+		a.ui.Step(StepFail, "Leftovers", err.Error())
+		return a.restoreIncomplete()
+	}
+	if len(removed) == 0 {
 		a.ui.Step(StepOK, "Leftovers", "none found")
 	}
 	if err := SaveState(a.dir, State{}); err != nil {
@@ -688,6 +733,19 @@ func cmdRestore(a *app, args []string) error {
 	a.ui.Rule()
 	a.ui.Text("Network restored. Confirm with: georotate verify")
 	return nil
+}
+
+// restoreIncomplete prints the manual fallback; restore never claims success it did not achieve.
+func (a *app) restoreIncomplete() error {
+	a.ui.Rule()
+	a.ui.Text("Restore incomplete. Remove the tunnel manually:")
+	if a.goos == "windows" {
+		a.ui.Text(`    "%ProgramFiles%\WireGuard\wireguard.exe" /uninstalltunnelservice georotate`)
+	} else {
+		a.ui.Text("    sudo wg-quick down georotate && sudo systemctl disable wg-quick@georotate")
+	}
+	a.ui.Text("Then run georotate restore again.")
+	return exitError{code: 1}
 }
 
 // ---- nodes -----------------------------------------------------------------
@@ -980,6 +1038,8 @@ func cmdVerify(a *app, args []string) error {
 		a.ui.Row("IPv6", a.ui.State("Pass"), r.IPv6.IP)
 	case "leak":
 		a.ui.Row("IPv6", a.ui.State("LEAK"), r.IPv6.IP+" · not Mullvad")
+	case "error":
+		a.ui.Row("IPv6", a.ui.State("Failed"), "not tested: "+errString(r.CfgErr))
 	default:
 		a.ui.Row("IPv6", a.ui.State("Blocked"), "no IPv6 egress (no leak)")
 	}
@@ -996,20 +1056,27 @@ func cmdVerify(a *app, args []string) error {
 		a.ui.Row("DNS", a.ui.State("Failed"), errString(r.DNSErr))
 	}
 	a.ui.Rule()
-	leak := r.IPv6Status() == "leak" || r.DNSStatus() == "leak" || r.IPv4Status() != "pass"
+	leak := r.IPv4Status() == "fail" || r.IPv6Status() == "leak" || r.DNSStatus() == "leak"
+	unverified := r.IPv4Status() == "error" || r.IPv6Status() == "error" || r.DNSStatus() == "error"
 	if !st.Active {
 		a.ui.Text("Not connected: this is your normal connection.")
 		return nil
 	}
-	st.IPv6, st.DNS, st.VerifiedAt = r.IPv6Status(), r.DNSStatus(), a.now()
-	if r.IPv4 != nil && r.IPv4.MullvadExit {
-		st.ExitIP = r.IPv4.IP
+	st.IPv6, st.DNS = r.IPv6Status(), r.DNSStatus()
+	if r.IPv4Status() == "pass" {
+		// Only a confirmed Mullvad exit refreshes the verified exit; a failed
+		// check must not make an old exit look freshly verified.
+		st.ExitIP, st.VerifiedAt = r.IPv4.IP, a.now()
 	}
 	if !a.dry {
 		SaveState(a.dir, st) // best effort: may need elevation on Windows
 	}
-	if leak {
+	switch {
+	case leak:
 		a.ui.Text("Protection problem detected. If it persists: georotate restore,", "then georotate start.")
+		return exitError{code: 1}
+	case unverified:
+		a.ui.Text("Some checks could not be verified (see above); this is not a pass.", "Try again in a moment: georotate verify")
 		return exitError{code: 1}
 	}
 	a.ui.Text("All checks passed: traffic and DNS leave through Mullvad.")

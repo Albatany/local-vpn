@@ -238,12 +238,18 @@ func acquireLock(path string, wait time.Duration) (func(), error) {
 	}
 }
 
-// lockHeld reports whether another holder currently owns the lock.
+// lockHeld reports whether another process currently owns the lock. It opens
+// the file read-only so unelevated commands (status) can probe it; a missing
+// or unreadable file cannot prove a holder, so it reads as "not running".
 func lockHeld(path string) bool {
-	release, err := acquireLock(path, 0)
+	f, err := os.Open(path)
 	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if lockFile(f) != nil {
 		return true
 	}
-	release()
+	unlockFile(f)
 	return false
 }

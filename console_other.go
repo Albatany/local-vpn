@@ -2,6 +2,11 @@
 
 package main
 
-import "os"
+import (
+	"os"
+	"os/exec"
+)
 
 func enableConsole(*os.File) bool { return true }
+
+func hideWindow(*exec.Cmd) {}

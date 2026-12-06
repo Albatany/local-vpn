@@ -52,6 +52,7 @@ func TestBackoff(t *testing.T) {
 
 func TestPauseResumeEditState(t *testing.T) {
 	a, fp, out := newTestApp(t, true)
+	fp.running = true // an active session has a running tunnel
 	if code := run([]string{"pause"}, a); code != 0 || !strings.Contains(out(), "not in auto mode") {
 		t.Error("pause outside auto")
 	}
@@ -73,7 +74,8 @@ func TestPauseResumeEditState(t *testing.T) {
 }
 
 func TestAutoRotateSingleNodeAdvancesSchedule(t *testing.T) {
-	a, _, _ := newTestApp(t, true)
+	a, fp, _ := newTestApp(t, true)
+	fp.running = true // an active session has a running tunnel
 	now := time.Now()
 	SaveState(a.dir, State{Active: true, Relay: "id-jpu-wg-001", RelayKey: "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
 		Center: Center{Point: Point{-6.2, 106.8}}, NextRotation: now.Add(-time.Second),

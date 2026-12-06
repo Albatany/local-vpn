@@ -8,7 +8,7 @@ exit node, chosen at random **inside a radius you set** around a fixed center,
 and changes it **only when you decide**: once per session, on demand, or on an
 interval.
 
-Example output (values from a real relay list; IP shown for illustration):
+Illustrative example (relay names and distances from the real relay list; IP and timings are examples):
 
 ```
   georotate · start
@@ -25,7 +25,10 @@ Example output (values from a real relay list; IP shown for illustration):
 ```
 
 - Single small binary (Windows and Debian), no GUI, no daemon unless you use auto mode.
-- WireGuard does the networking. georotate never edits your routing table, DNS or firewall itself.
+- WireGuard does the networking: the official WireGuard tools apply and remove routes, DNS and
+  the kill switch. On Debian, georotate supplies the kill-switch rules that wg-quick applies;
+  they are tagged `georotate` so `restore` can find leftovers. georotate never edits other
+  network settings.
 - Kill switch, DNS and IPv6 leak protection, and a live leak check (`georotate verify`).
 - No telemetry, no tracking, no browsing logs.
 
@@ -294,9 +297,11 @@ There is no telemetry.
   (with `--persist reboot`) and stays on its last node; run `georotate resume`.
 - No zero-downtime claim. New connections switch within about one handshake,
   but existing connections break when the IP changes.
-- Tested on Windows. Debian support is covered by automated tests and CI, but
-  a real-network Debian test has not been done yet. See
-  [docs/testing.md](docs/testing.md).
+- Linux kill switch covers traffic from this machine (iptables `OUTPUT`).
+  Containers or VMs that route through the host (`FORWARD`) are not covered.
+- **Real-network tests on Windows and Debian are still pending.** Automated
+  tests and CI pass; see [docs/testing.md](docs/testing.md) for exactly what
+  has and has not been tested.
 
 ## Troubleshooting
 
@@ -305,7 +310,7 @@ There is no telemetry.
 | `Handshake: no answer` on start | Restrictive network: `georotate start --port 53` (or `--port 123`) |
 | No internet after a crash | `georotate restore`. Manual fallback: Windows `wireguard /uninstalltunnelservice georotate`; Debian `sudo wg-quick down georotate` |
 | `no exit node within … km` | Increase `--radius`; the message names the nearest node and distance |
-| `verify` shows a DNS leak | Turn off "secure DNS"/DoH in your browser, then `georotate restore` and `start` again |
+| `verify` shows a DNS leak | Your system resolver is not using Mullvad DNS: run `georotate restore`, then `start` again. Note that browsers with "secure DNS" (DoH) bypass the system resolver entirely; turn it off or point it to Mullvad's DoH |
 | `this command changes network settings` | Use an elevated terminal (Windows) or `sudo` (Linux) |
 | `cannot detect your location while connected` | Use `--center initial`, a city, or coordinates |
 | `DNS=` errors on Debian | `sudo apt install openresolv`, or enable systemd-resolved |

@@ -81,3 +81,19 @@ func TestChooseLatency(t *testing.T) {
 		t.Errorf("max latency: %v %v", got.Relay.Hostname, err)
 	}
 }
+
+// Review I9: when no candidate can be measured (pings travel through a dead
+// relay during failover), selection falls back to random with a note.
+func TestChooseFallsBackWhenLatencyUnmeasurable(t *testing.T) {
+	cs := []Candidate{cand("a", "1.1.1.1", 1), cand("b", "2.2.2.2", 2)}
+	dead := func(string) (int, error) { return 0, errors.New("timeout") }
+	for _, o := range []SelectOpts{
+		{Prefer: "random", MaxLatencyMS: 50, Ping: dead, Rand: rand.New(rand.NewPCG(5, 6))},
+		{Prefer: "latency", Ping: dead, Rand: rand.New(rand.NewPCG(7, 8))},
+	} {
+		got, notes, err := Choose(cs, Exclusions{}, o)
+		if err != nil || got.Relay.Hostname == "" || len(notes) == 0 {
+			t.Errorf("prefer=%s max=%d: %v %v %v", o.Prefer, o.MaxLatencyMS, got.Relay.Hostname, notes, err)
+		}
+	}
+}

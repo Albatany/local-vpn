@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -86,6 +87,7 @@ func (c Checker) Detect(ctx context.Context) (IPInfo, error) {
 }
 
 type Report struct {
+	CfgErr    error // the check configuration could not be fetched
 	IPv4      *IPInfo
 	IPv4Err   error
 	IPv6      *IPInfo
@@ -100,7 +102,7 @@ func (c Checker) Verify(ctx context.Context) Report {
 	var cfg CheckConfig
 	if err := c.getJSON(ctx, c.Base+"/config", &cfg); err != nil {
 		cfg = CheckConfig{IPv4URL: c.Base}
-		r.IPv6Err, r.DNSErr = err, err
+		r.CfgErr, r.IPv6Err, r.DNSErr = err, err, err
 	}
 	// Like Mullvad's check page, every request runs concurrently: total time is
 	// the slowest check (often the IPv6 timeout), not the sum of all of them.
@@ -110,7 +112,11 @@ func (c Checker) Verify(ctx context.Context) Report {
 		defer wg.Done()
 		var v4 IPInfo
 		if r.IPv4Err = c.getJSON(ctx, cfg.IPv4URL+"/json", &v4); r.IPv4Err == nil {
-			r.IPv4 = &v4
+			if ip, err := netip.ParseAddr(v4.IP); err == nil && ip.Is4() {
+				r.IPv4 = &v4
+			} else {
+				r.IPv4Err = errors.New("check service returned an invalid IPv4 address")
+			}
 		}
 	}()
 	if cfg.IPv6URL != "" {
@@ -121,7 +127,11 @@ func (c Checker) Verify(ctx context.Context) Report {
 			defer cancel()
 			var v6 IPInfo
 			if r.IPv6Err = c.getJSON(ctx6, cfg.IPv6URL+"/json", &v6); r.IPv6Err == nil {
-				r.IPv6 = &v6
+				if ip, err := netip.ParseAddr(v6.IP); err == nil && ip.Is6() {
+					r.IPv6 = &v6
+				} else {
+					r.IPv6Err = errors.New("check service returned an invalid IPv6 address")
+				}
 			}
 		}()
 	}
@@ -170,9 +180,12 @@ func (r Report) IPv4Status() string {
 	}
 }
 
-// IPv6Status: a failed IPv6 request means no IPv6 egress, which is not a leak.
+// IPv6Status: a failed IPv6 request means no IPv6 egress, which is not a leak;
+// if the check could not even be set up, IPv6 was not tested ("error").
 func (r Report) IPv6Status() string {
 	switch {
+	case r.CfgErr != nil:
+		return "error"
 	case r.IPv6 == nil:
 		return "blocked"
 	case r.IPv6.MullvadExit:

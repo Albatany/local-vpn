@@ -25,7 +25,7 @@ Last updated: 2026-12-06 · version 0.1.0-dev · environment: Windows 11
 | Cross-compilation | windows/amd64, windows/arm64, linux/amd64, linux/arm64 all build (`CGO_ENABLED=0`). Binary size 7.9 MB |
 | Watcher resource use: real process, **simulated session** (auto mode, next rotation in 1 h, no tunnel) | Working set 10.0–10.2 MB. CPU 0 ms over 32 s (below the timer resolution). Exited by itself 3.9 s after the session was ended |
 
-## Simulated (automated, `go test ./...`: 41 pass, 0 fail, 2 opt-in live tests skipped)
+## Simulated (automated, `go test ./...`: 58 pass, 0 fail, 2 opt-in live tests skipped)
 
 | Area | Tests |
 |---|---|
@@ -40,8 +40,16 @@ Last updated: 2026-12-06 · version 0.1.0-dev · environment: Windows 11
 | Verification | `TestVerifyStatuses` (leak detection), `TestVerifyRunsChecksConcurrently`, `TestTriggerDNS`, `TestICMPChecksumRFC1071` |
 | Terminal | `TestStatusLayout`, `TestStepMarkersAndClean` (terminal-escape stripping), `TestMenu`, `TestNetworkLabel`, `TestWizardBasic`, `TestWizardKillSwitchOffNeedsConfirmation`, `TestInteractiveQuitsOnEOF` |
 
+| Review regressions | `TestWriteAtomicIgnoresPlantedTemp`, `TestRelayCacheIsRevalidated`, `TestParseRelaysDropsControlCharsInText`, `TestLoadRelaysDoesNotCreateDataDir`, `TestLockHeldReadOnlyProbe`, `TestChooseFallsBackWhenLatencyUnmeasurable`, `TestVerifyRejectsInvalidIP`, `TestVerifyConfigFailureIsNotNoLeak`, `TestStartNonMullvadExitIsNotStored`, `TestVerifyFailuresAreNotPasses`, `TestRestoreIncompleteOnFailure`, `TestFailedStartSweepsLeftovers`, `TestStartWarnsSingleNode`, `TestStaleSessionAfterReboot`, `TestHostPlatformFullyWired`, plus Windows-only `TestChildProcessesHaveNoConsoleWindow` and `TestWireGuardDirPrefersNativeProgramFiles` |
+
+Each regression test was watched failing before its fix.
+
 The race detector is not available on the local windows/386 toolchain. CI
 runs `go test -race` on Linux.
+
+Not covered by automated tests: the Windows ownership/ACL code (`secureDir`,
+which needs an elevated process) and the platform service glue. These are
+checked by `georotate doctor` and in the real Windows test.
 
 ## Failed
 

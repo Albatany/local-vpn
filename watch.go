@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -118,6 +119,10 @@ func (a *app) watchRotate(reason string) {
 	}
 	defer release()
 	err = a.rotate(reason)
+	if errors.Is(err, errSessionEnded) {
+		logEvent(a.dir, reason+": tunnel is not running; session ended")
+		return // state was cleared, so the watcher exits on its next tick
+	}
 	st, lerr := LoadState(a.dir)
 	if lerr != nil {
 		return
@@ -181,6 +186,9 @@ func cmdPause(a *app, args []string) error {
 		return err
 	}
 	defer release()
+	if _, running, _ := a.plat.State(); !running {
+		return a.endStaleSession()
+	}
 	st.Paused = true
 	if err := SaveState(a.dir, st); err != nil {
 		return err
@@ -215,6 +223,9 @@ func cmdResume(a *app, args []string) error {
 		return err
 	}
 	defer release()
+	if _, running, _ := a.plat.State(); !running {
+		return a.endStaleSession()
+	}
 	st.Paused = false
 	st.NextRotation = a.now().Add(st.Settings.Interval.Duration)
 	if err := SaveState(a.dir, st); err != nil {

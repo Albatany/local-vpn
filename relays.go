@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"time"
 )
 
@@ -64,6 +66,18 @@ type apiRelays struct {
 
 var hostnameRe = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
+// valid checks every field that is written into a config or printed
+// (trust boundary for both the API response and the on-disk cache).
+func (r Relay) valid() bool {
+	ip, err := netip.ParseAddr(r.IPv4)
+	return err == nil && ip.Is4() && ip.String() == r.IPv4 && validKey(r.PublicKey) &&
+		hostnameRe.MatchString(r.Hostname) && printable(r.City) && printable(r.Country) &&
+		r.Point.Lat >= -90 && r.Point.Lat <= 90 && r.Point.Lon >= -180 && r.Point.Lon <= 180
+}
+
+// printable rejects empty, overlong or control-character text.
+func printable(s string) bool { return s != "" && len(s) <= 64 && clean(s) == s }
+
 // validKey reports whether s is a base64 WireGuard key (32 bytes).
 func validKey(s string) bool {
 	b, err := base64.StdEncoding.DecodeString(s)
@@ -89,15 +103,14 @@ func ParseRelays(r io.Reader) (*RelayList, error) {
 	}
 	for _, x := range api.Wireguard.Relays {
 		loc, ok := api.Locations[x.Location]
-		ip, err := netip.ParseAddr(x.IPv4)
-		if !ok || err != nil || !ip.Is4() || !validKey(x.PublicKey) || !hostnameRe.MatchString(x.Hostname) ||
-			loc.Latitude < -90 || loc.Latitude > 90 || loc.Longitude < -180 || loc.Longitude > 180 {
-			continue // dropped: malformed or unsafe entry
+		if !ok {
+			continue
 		}
-		l.Relays = append(l.Relays, Relay{
-			Hostname: x.Hostname, Location: x.Location, City: loc.City, Country: loc.Country,
-			PublicKey: x.PublicKey, IPv4: ip.String(), Point: Point{loc.Latitude, loc.Longitude}, Active: x.Active,
-		})
+		r := Relay{Hostname: x.Hostname, Location: x.Location, City: loc.City, Country: loc.Country,
+			PublicKey: x.PublicKey, IPv4: x.IPv4, Point: Point{loc.Latitude, loc.Longitude}, Active: x.Active}
+		if r.valid() {
+			l.Relays = append(l.Relays, r)
+		} // else dropped: malformed or unsafe entry
 	}
 	if len(l.Relays) == 0 {
 		return nil, errors.New("relay list: no valid WireGuard relays")
@@ -123,15 +136,12 @@ func LoadRelays(ctx context.Context, dir string, refresh bool, client *http.Clie
 		return nil, nil, err
 	}
 	fresh.Fetched = time.Now().UTC()
-	data, err := json.Marshal(fresh)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fresh, []string{"could not create data directory: " + err.Error()}, nil
-	}
-	if err := writeAtomic(path, data, 0o644); err != nil {
-		return fresh, []string{"could not cache relay list: " + err.Error()}, nil
+	// The cache is an optimization: it is only written into an existing data
+	// directory (created by an elevated command), never by read-only commands.
+	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+		if data, err := json.Marshal(fresh); err == nil {
+			writeAtomic(path, data, 0o644)
+		}
 	}
 	return fresh, nil, nil
 }
@@ -160,7 +170,13 @@ func readRelayCache(path string) (*RelayList, error) {
 		return nil, err
 	}
 	var l RelayList
-	if err := json.Unmarshal(data, &l); err != nil || len(l.Relays) == 0 {
+	if err := json.Unmarshal(data, &l); err != nil {
+		return nil, errors.New("relay cache unreadable")
+	}
+	// Re-validate: the cache file is not trusted more than the API.
+	l.Relays = slices.DeleteFunc(l.Relays, func(r Relay) bool { return !r.valid() })
+	gw, err := netip.ParseAddr(l.Gateway)
+	if len(l.Relays) == 0 || err != nil || !gw.Is4() {
 		return nil, errors.New("relay cache unreadable")
 	}
 	return &l, nil
@@ -197,9 +213,16 @@ func (l *RelayList) PortAllowed(p int) bool {
 // writeAtomic replaces path with data via a synced temp file and rename, so a
 // crash never leaves a half-written state or config file behind.
 func writeAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	// CreateTemp opens a new, randomly named file exclusively, so a file
+	// planted next to the target can never be reused.
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(perm); err != nil && runtime.GOOS != "windows" {
+		f.Close()
+		os.Remove(tmp)
 		return err
 	}
 	if _, err := f.Write(data); err != nil {

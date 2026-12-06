@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -71,5 +73,16 @@ func TestDryRunner(t *testing.T) {
 	out, err := dryRunner(&b)("wireguard.exe", "/installtunnelservice", `C:\x\georotate.conf`)
 	if err != nil || out != "" || !strings.Contains(b.String(), `would run: wireguard.exe /installtunnelservice C:\x\georotate.conf`) {
 		t.Errorf("%q", b.String())
+	}
+}
+
+// Every OS operation must be wired for the host OS: a missing field compiles
+// but panics on first real use (found in review for EnsureDataDir).
+func TestHostPlatformFullyWired(t *testing.T) {
+	v := reflect.ValueOf(host)
+	for i := 0; i < v.NumField(); i++ {
+		if v.Field(i).IsNil() {
+			t.Errorf("host Platform.%s is nil on %s", v.Type().Field(i).Name, runtime.GOOS)
+		}
 	}
 }

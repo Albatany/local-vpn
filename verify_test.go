@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -107,5 +108,49 @@ func TestVerifyRunsChecksConcurrently(t *testing.T) {
 	}
 	if r.IPv4Status() != "pass" || r.IPv6Status() != "pass" || r.DNSStatus() != "pass" {
 		t.Errorf("%s %s %s", r.IPv4Status(), r.IPv6Status(), r.DNSStatus())
+	}
+}
+
+func checkServer(t *testing.T, routes map[string]string) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if strings.HasPrefix(path, "/dns/") {
+			path = "/dns/"
+		}
+		body, ok := routes[path]
+		if !ok || body == "500" {
+			w.WriteHeader(500)
+			return
+		}
+		fmt.Fprint(w, strings.ReplaceAll(body, "SRV", srv.URL))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func checkerOn(srv *httptest.Server) Checker {
+	return Checker{Client: srv.Client(), Base: srv.URL, LeakURL: func(id, d string) string { return srv.URL + "/dns/" + id }}
+}
+
+// Review I8: an IP that is not an IP is an error, never printed or stored.
+func TestVerifyRejectsInvalidIP(t *testing.T) {
+	srv := checkServer(t, map[string]string{
+		"/config":  `{"dns_leak_domain":"x","ipv4_url":"SRV/v4","ipv6_url":"SRV/v6"}`,
+		"/v4/json": `{"ip":"1.2.3.4\u001b[31m","mullvad_exit_ip":true}`,
+		"/dns/":    `[{"ip":"10.64.0.1","mullvad_dns":true}]`,
+	})
+	if r := checkerOn(srv).Verify(context.Background()); r.IPv4Status() != "error" {
+		t.Errorf("invalid IPv4 accepted: %s", r.IPv4Status())
+	}
+}
+
+// Review M10: if the check config cannot be fetched, IPv6 was not tested.
+func TestVerifyConfigFailureIsNotNoLeak(t *testing.T) {
+	srv := checkServer(t, map[string]string{"/json": `{"ip":"185.65.134.1","mullvad_exit_ip":true}`})
+	r := checkerOn(srv).Verify(context.Background())
+	if r.IPv6Status() == "blocked" || r.DNSStatus() == "pass" {
+		t.Errorf("untested checks reported as safe: ipv6=%s dns=%s", r.IPv6Status(), r.DNSStatus())
 	}
 }

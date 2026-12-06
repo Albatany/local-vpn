@@ -20,7 +20,19 @@ const serviceName = "WireGuardTunnel$" + TunnelName
 // Only SYSTEM and Administrators may read the secret directory (inherited by files).
 const secretSDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 
-func wireguardDir() string { return filepath.Join(os.Getenv("ProgramFiles"), "WireGuard") }
+// The data directory (spec §5.10): SYSTEM/Administrators full, Users read-only.
+// Protecting it drops ProgramData's inherited "Users may create files" right.
+const dataSDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)"
+
+// wireguardDir prefers ProgramW6432: a 32-bit build sees ProgramFiles as
+// "Program Files (x86)", but the official MSI installs to the native folder.
+func wireguardDir() string {
+	pf := os.Getenv("ProgramW6432")
+	if pf == "" {
+		pf = os.Getenv("ProgramFiles")
+	}
+	return filepath.Join(pf, "WireGuard")
+}
 func wireguardExe() string { return filepath.Join(wireguardDir(), "wireguard.exe") }
 
 var host = Platform{
@@ -35,15 +47,26 @@ var host = Platform{
 	ConfPath:        func() string { return filepath.Join(DataDir(), "secret", TunnelName+".conf") },
 	SecretDir:       func() string { return filepath.Join(DataDir(), "secret") },
 	EnsureSecretDir: winEnsureSecretDir,
+	EnsureDataDir:   func() error { return secureDir(DataDir(), dataSDDL) },
 	Doctor:          winDoctor,
 }
 
 func winEnsureSecretDir() error {
-	dir := filepath.Join(DataDir(), "secret")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := secureDir(DataDir(), dataSDDL); err != nil {
 		return err
 	}
-	sd, err := windows.SecurityDescriptorFromString(secretSDDL)
+	return secureDir(filepath.Join(DataDir(), "secret"), secretSDDL)
+}
+
+// secureDir creates dir if needed, makes Administrators its owner, applies a
+// protected DACL, and resets every entry inside to Administrators-owned with
+// inherited permissions. A folder first created by an unelevated run (owned by
+// that user) is taken back; if that is impossible the command refuses.
+func secureDir(dir, sddl string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
 	}
@@ -51,8 +74,44 @@ func winEnsureSecretDir() error {
 	if err != nil {
 		return err
 	}
-	return windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return err
+	}
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		admins, nil, dacl, nil); err != nil {
+		return fmt.Errorf("cannot secure it (%v); delete the folder and run the command again", err)
+	}
+	empty, err := windows.ACLFromEntries(nil, nil)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue // only "secret", secured by its own call
+		}
+		if err := windows.SetNamedSecurityInfo(filepath.Join(dir, e.Name()), windows.SE_FILE_OBJECT,
+			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION,
+			admins, nil, empty, nil); err != nil {
+			return fmt.Errorf("cannot secure %s (%v); delete it and run the command again", e.Name(), err)
+		}
+	}
+	return nil
+}
+
+// ownedByAdmins reports whether path is owned by Administrators or SYSTEM.
+func ownedByAdmins(path string) bool {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	owner, _, err := sd.Owner()
+	return err == nil && (owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) || owner.IsWellKnown(windows.WinLocalSystemSid))
 }
 
 func winUp(run Runner, conf, persist string) error {
@@ -198,6 +257,10 @@ func winDoctor() []Check {
 		Detail: strings.TrimSpace(string(out)), Fix: "install the official MSI from https://www.wireguard.com/install/"})
 	cs = append(cs, Check{Name: "Elevated terminal", OK: windows.GetCurrentProcessToken().IsElevated(),
 		Fix: "open Terminal with \"Run as administrator\" for start, rotate, stop and restore"})
+	if d := DataDir(); fileExists(d) {
+		cs = append(cs, Check{Name: "Data directory owner", OK: ownedByAdmins(d), Detail: "Administrators or SYSTEM",
+			Fix: "delete " + d + " and run any elevated georotate command to recreate it securely"})
+	}
 	dir := filepath.Join(DataDir(), "secret")
 	if fileExists(dir) {
 		sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
