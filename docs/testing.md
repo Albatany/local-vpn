@@ -45,7 +45,32 @@ adapters were snapshotted before and compared after: identical.
 | Machine stays online with the tunnel up and after peer changes | Pass (TCP to 1.1.1.1:443 and DNS lookup) |
 | `restore` (real platform) | Pass. Service removed, no leftovers, session reset |
 
-## Simulated (automated, `go test ./...`: 59 pass, 0 fail, 3 opt-in tests skipped)
+## Real (Mullvad relays, account without paid time)
+
+The real `georotate` CLI (amd64), elevated, real data folder
+(`%ProgramData%\georotate`), a real Mullvad WireGuard config, and a local
+dead-man switch (150 s; not needed). A probe tried TCP to 1.1.1.1:443 every
+250 ms and recorded the tunnel service state. Default routes (IPv4/IPv6),
+DNS servers (IPv4/IPv6) and adapters were identical before and after.
+
+| Test | Result |
+|---|---|
+| `config import` of a real Mullvad config; then `doctor` | Pass. Identity saved; all doctor checks green, including folder owner and secret ACL on the real `%ProgramData%` |
+| `config import --dry-run` of the real Mullvad `.zip` (2 Jakarta configs), unelevated | Pass. "the config is valid; nothing was saved" (added in this round, see below) |
+| H6: `nodes --center Jambi --radius 1000` elevated (raw ICMP) | Pass. 10 nodes (Singapore 323 km, Kuala Lumpur 569 km, Jakarta 623 km), latency 16–35 ms |
+| `start --center Jambi --radius 1000` | Tunnel installed with the kill switch; no handshake from `sg-sin-wg-001` within 10 s; tunnel removed and the normal connection was back (exit 1). Consistent with the account having no paid time. Not ruled out: UDP 51820 blocked on this network |
+| Kill switch while the exit node does not answer | Pass. 0 of 12 connections got out while the tunnel service was running (8.6 s). 3 connections passed during `StartPending`, before the tunnel existed (same as not connected). 114 of 114 passed outside the test window |
+| `verify` after the failed start | Correct: not connected, real IP, IPv6 blocked (no IPv6 egress), DNS via the ISP |
+| `restore`, `status` | Pass. Nothing left over |
+
+UX findings from this run, fixed with tests watched failing first:
+- The handshake hint named only a blocked port; it now also names an account
+  without time (`TestStartHandshakeFailureNamesLikelyCauses`).
+- Mullvad hands out a `.zip`; `config import` now reads it
+  (`TestConfigImportAcceptsMullvadZip`) and accepts `--dry-run`, which was
+  unreachable from the CLI before (`TestConfigImportDryRunValidatesUnelevated`).
+
+## Simulated (automated, `go test ./...`: 62 pass, 0 fail, 3 opt-in tests skipped)
 
 | Area | Tests |
 |---|---|
@@ -60,7 +85,7 @@ adapters were snapshotted before and compared after: identical.
 | Verification | `TestVerifyStatuses` (leak detection), `TestVerifyRunsChecksConcurrently`, `TestTriggerDNS`, `TestICMPChecksumRFC1071` |
 | Terminal | `TestStatusLayout`, `TestStepMarkersAndClean` (terminal-escape stripping), `TestMenu`, `TestNetworkLabel`, `TestWizardBasic`, `TestWizardKillSwitchOffNeedsConfirmation`, `TestInteractiveQuitsOnEOF` |
 
-| Review regressions | `TestWriteAtomicIgnoresPlantedTemp`, `TestRelayCacheIsRevalidated`, `TestParseRelaysDropsControlCharsInText`, `TestLoadRelaysDoesNotCreateDataDir`, `TestLockHeldReadOnlyProbe`, `TestChooseFallsBackWhenLatencyUnmeasurable`, `TestVerifyRejectsInvalidIP`, `TestVerifyConfigFailureIsNotNoLeak`, `TestStartNonMullvadExitIsNotStored`, `TestVerifyFailuresAreNotPasses`, `TestRestoreIncompleteOnFailure`, `TestFailedStartSweepsLeftovers`, `TestStartWarnsSingleNode`, `TestStaleSessionAfterReboot`, `TestHostPlatformFullyWired`, plus Windows-only `TestChildProcessesHaveNoConsoleWindow`, `TestWireGuardDirPrefersNativeProgramFiles` and `TestInheritOnlyDACLResetsToInheritedACEs` |
+| Review regressions | `TestWriteAtomicIgnoresPlantedTemp`, `TestRelayCacheIsRevalidated`, `TestParseRelaysDropsControlCharsInText`, `TestLoadRelaysDoesNotCreateDataDir`, `TestLockHeldReadOnlyProbe`, `TestChooseFallsBackWhenLatencyUnmeasurable`, `TestVerifyRejectsInvalidIP`, `TestVerifyConfigFailureIsNotNoLeak`, `TestStartNonMullvadExitIsNotStored`, `TestVerifyFailuresAreNotPasses`, `TestRestoreIncompleteOnFailure`, `TestFailedStartSweepsLeftovers`, `TestStartWarnsSingleNode`, `TestStaleSessionAfterReboot`, `TestHostPlatformFullyWired`, `TestStartHandshakeFailureNamesLikelyCauses`, `TestConfigImportAcceptsMullvadZip`, `TestConfigImportDryRunValidatesUnelevated`, plus Windows-only `TestChildProcessesHaveNoConsoleWindow`, `TestWireGuardDirPrefersNativeProgramFiles` and `TestInheritOnlyDACLResetsToInheritedACEs` |
 
 Each regression test was watched failing before its fix.
 
@@ -85,8 +110,8 @@ above).
 
 | Test | Blocker |
 |---|---|
-| Actual public IP change, exit-node connectivity, session persistence, manual and auto rotation, rotation downtime, kill switch, DNS/IPv6 leak while connected, network recovery, exit-node failure, unexpected termination | The Mullvad account on the dev machine has no paid time, and no Mullvad WireGuard config has been downloaded |
-| Hypotheses H2, H3, H5, H6 (spec §7): WFP kill-switch filters surviving peer changes, 10.64.0.1 pre-handshake, watcher surviving terminal close, raw ICMP as admin. (H1 and H4 passed on the harmless tunnel) | Same as above |
+| Actual public IP change, exit-node connectivity, session persistence, manual and auto rotation, rotation downtime, kill switch while connected and during a peer swap, DNS/IPv6 leak while connected, network recovery, unexpected termination | The Mullvad account on the dev machine has no paid time (a config is imported; relays do not complete the handshake) |
+| Hypotheses H2, H3, H5 (spec §7): WFP kill-switch filters surviving peer changes, 10.64.0.1 pre-handshake, watcher surviving terminal close. (H1 and H4 passed on the harmless tunnel; H6 passed against real relays) | Same as above |
 | IPv6 leak test with a real IPv6 path | The dev network has no IPv6 egress, so only the "blocked" state can be observed here |
 | Debian real-network test | No Debian host, WSL or Docker on the dev machine. Covered by CI unit tests only |
 | Wi-Fi, public Wi-Fi, hotspot, network switching | Dev machine is on Ethernet |
