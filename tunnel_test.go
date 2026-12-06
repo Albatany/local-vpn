@@ -181,3 +181,23 @@ func TestSwitchPeerRemovesStrayPeersAndReportsFailedRollback(t *testing.T) {
 		t.Errorf("a failed rollback must be reported as such, got %v", err)
 	}
 }
+
+// A hung external tool (wg-quick waiting on resolvconf, a stuck service
+// manager) must not hang georotate while it holds the global lock.
+func TestExecRunnerTimesOut(t *testing.T) {
+	old := cmdTimeout
+	cmdTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { cmdTimeout = old })
+	name, args := "sleep", []string{"5"}
+	if runtime.GOOS == "windows" {
+		name, args = "ping", []string{"-n", "6", "127.0.0.1"}
+	}
+	start := time.Now()
+	_, err := execRunner(name, args...)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("err = %v, want a timeout", err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("took %s; the timeout did not stop the command", d)
+	}
+}

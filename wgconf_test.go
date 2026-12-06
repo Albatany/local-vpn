@@ -69,3 +69,28 @@ func TestRenderConf(t *testing.T) {
 		t.Errorf("identity round-trip %v %v", id, err)
 	}
 }
+
+// wg-quick runs hooks under `set -e`: a failing PreDown aborts `down` before
+// the interface is deleted, so stop/restore (and the manual wg-quick down)
+// would fail whenever another tool already removed a georotate rule.
+func TestLinuxPreDownToleratesMissingRules(t *testing.T) {
+	for _, lan := range []bool{false, true} {
+		conf := RenderConf(TunnelSpec{ID: Identity{PrivateKey: privKey, Address: "10.66.1.2/32"}, DNS: "10.64.0.1",
+			Peer: Relay{PublicKey: sgKey, IPv4: "192.0.2.1"}, Port: 51820, KillSwitch: true, AllowLAN: lan, GOOS: "linux"})
+		n := 0
+		for _, line := range strings.Split(conf, "\n") {
+			if strings.HasPrefix(line, "PreDown = ") {
+				n++
+				if !strings.HasSuffix(line, " || true") {
+					t.Errorf("allow-lan=%v: PreDown can abort wg-quick down: %q", lan, line)
+				}
+			}
+			if strings.HasPrefix(line, "PostUp = ") && strings.HasSuffix(line, "|| true") {
+				t.Errorf("PostUp must fail loudly (a missing kill switch is not optional): %q", line)
+			}
+		}
+		if n == 0 {
+			t.Error("no PreDown lines rendered")
+		}
+	}
+}

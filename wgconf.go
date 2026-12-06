@@ -135,14 +135,16 @@ func RenderConf(s TunnelSpec) string {
 				fmt.Fprintf(&b, "PostUp = ip6tables -I OUTPUT -m comment --comment georotate -d %s -j ACCEPT\n", n)
 			}
 			for _, n := range lan4 {
-				fmt.Fprintf(&b, "PreDown = iptables -D OUTPUT -m comment --comment georotate -d %s -j ACCEPT\n", n)
+				fmt.Fprintf(&b, "PreDown = iptables -D OUTPUT -m comment --comment georotate -d %s -j ACCEPT || true\n", n)
 			}
 			for _, n := range lan6 {
-				fmt.Fprintf(&b, "PreDown = ip6tables -D OUTPUT -m comment --comment georotate -d %s -j ACCEPT\n", n)
+				fmt.Fprintf(&b, "PreDown = ip6tables -D OUTPUT -m comment --comment georotate -d %s -j ACCEPT || true\n", n)
 			}
 		}
+		// "|| true": wg-quick runs hooks under set -e, so a rule another tool
+		// already removed would otherwise abort "down" and strand the tunnel.
 		for _, ipt := range []string{"iptables", "ip6tables"} {
-			fmt.Fprintf(&b, "PreDown = %s -D %s\n", ipt, killRule)
+			fmt.Fprintf(&b, "PreDown = %s -D %s || true\n", ipt, killRule)
 		}
 	}
 	fmt.Fprintf(&b, "\n[Peer]\nPublicKey = %s\nEndpoint = %s:%d\nAllowedIPs = %s\nPersistentKeepalive = 25\n",

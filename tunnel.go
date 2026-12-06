@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +15,17 @@ import (
 // Tests and --dry-run substitute their own.
 type Runner func(name string, args ...string) (string, error)
 
+// cmdTimeout bounds every external command (wg, wg-quick, systemctl,
+// wireguard.exe) so a hung tool cannot hold the global lock forever.
+var cmdTimeout = 2 * time.Minute
+
 func execRunner(name string, args ...string) (string, error) {
-	out, err := newCmd(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := newCmdContext(ctx, name, args...).CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		err = fmt.Errorf("timed out after %s", cmdTimeout)
+	}
 	s := strings.TrimSpace(string(out))
 	if err != nil {
 		if s != "" {
@@ -156,8 +166,13 @@ type Platform struct {
 // window (the detached watcher has no console, so each wg.exe call would
 // otherwise flash a new window).
 func newCmd(name string, args ...string) *exec.Cmd {
-	cmd := exec.Command(name, args...)
+	return newCmdContext(context.Background(), name, args...)
+}
+
+func newCmdContext(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
 	hideWindow(cmd)
+	cmd.WaitDelay = 2 * time.Second // do not wait on pipes held by grandchildren
 	return cmd
 }
 
