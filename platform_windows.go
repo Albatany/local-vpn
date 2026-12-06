@@ -83,7 +83,7 @@ func secureDir(dir, sddl string) error {
 		admins, nil, dacl, nil); err != nil {
 		return fmt.Errorf("cannot secure it (%v); delete the folder and run the command again", err)
 	}
-	empty, err := windows.ACLFromEntries(nil, nil)
+	empty, err := inheritOnlyDACL()
 	if err != nil {
 		return err
 	}
@@ -102,6 +102,23 @@ func secureDir(dir, sddl string) error {
 		}
 	}
 	return nil
+}
+
+// inheritOnlyDACL is an empty (not nil) DACL: applied with
+// UNPROTECTED_DACL_SECURITY_INFORMATION it leaves only inherited entries.
+// windows.ACLFromEntries(nil, nil) cannot build it: SetEntriesInAcl returns a
+// NULL ACL for zero entries and x/sys dereferences it. A nil DACL would mean
+// "Everyone: full access", so the empty one comes from SDDL "D:".
+func inheritOnlyDACL() (*windows.ACL, error) {
+	sd, err := windows.SecurityDescriptorFromString("D:")
+	if err != nil {
+		return nil, err
+	}
+	dacl, _, err := sd.DACL()
+	if err == nil && dacl == nil {
+		err = errors.New("empty DACL came back nil")
+	}
+	return dacl, err
 }
 
 // ownedByAdmins reports whether path is owned by Administrators or SYSTEM.
