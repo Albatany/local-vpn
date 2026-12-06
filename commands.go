@@ -300,35 +300,33 @@ func (a *app) startWith(s Settings, cfg Config) error {
 }
 
 func (a *app) connect(s Settings, c Center) error {
-	id, err := a.identity()
+	provider := a.providerFor(s)
+	src, err := a.loadSource(provider)
 	if err != nil {
 		return err
 	}
-	relays, err := a.relays(false)
-	if err != nil {
-		return err
-	}
-	if !relays.PortAllowed(s.Port) {
-		return usageError{fmt.Sprintf("port %d is not accepted by Mullvad relays; allowed ranges: %v", s.Port, relays.Ports)}
+	if !src.pool && !src.list.PortAllowed(s.Port) {
+		return usageError{fmt.Sprintf("port %d is not accepted by Mullvad relays; allowed ranges: %v", s.Port, src.list.Ports)}
 	}
 	a.ui.Header("start")
 	a.ui.Step(StepOK, "Center", fmt.Sprintf("%s  (%.2f, %.2f)", c.Label, c.Point.Lat, c.Point.Lon))
-	cands := InRadius(relays.Relays, c.Point, s.RadiusKM)
+	label := map[bool]string{false: "Relays", true: "Pool"}[src.pool]
+	cands := InRadius(src.relays, c.Point, s.RadiusKM)
 	if len(cands) == 0 {
-		a.ui.Step(StepFail, "Relays", "none within "+fmtKM(s.RadiusKM))
-		if n, ok := Nearest(relays.Relays, c.Point); ok {
+		a.ui.Step(StepFail, label, "none within "+fmtKM(s.RadiusKM))
+		if n, ok := Nearest(src.relays, c.Point); ok {
 			a.ui.Text(fmt.Sprintf("Nearest exit node: %s, %s at %s (%s).", n.Relay.City, n.Relay.Country, fmtKM(n.DistanceKM), n.Relay.Hostname),
 				fmt.Sprintf("georotate never widens the radius by itself. To use it: --radius %.0f", n.DistanceKM+1))
 		}
 		return exitError{code: 3}
 	}
 	active := 0
-	for _, r := range relays.Relays {
+	for _, r := range src.relays {
 		if r.Active {
 			active++
 		}
 	}
-	a.ui.Step(StepOK, "Relays", fmt.Sprintf("%d active · %d within %s", active, len(cands), fmtKM(s.RadiusKM)))
+	a.ui.Step(StepOK, label, fmt.Sprintf("%d active · %d within %s", active, len(cands), fmtKM(s.RadiusKM)))
 	pick, notes, err := Choose(cands, Exclusions{}, a.selectOpts(s))
 	for _, n := range notes {
 		a.ui.Warn(n)
@@ -342,8 +340,11 @@ func (a *app) connect(s Settings, c Center) error {
 		}
 	}
 	a.ui.Step(StepOK, "Selected", fmt.Sprintf("%s · %s · %s%s", pick.Relay.Hostname, pick.Relay.City, fmtKM(pick.DistanceKM), latencyNote(pick.LatencyMS)))
-	conf := RenderConf(TunnelSpec{ID: id, DNS: relays.Gateway, Peer: pick.Relay, Port: s.Port,
-		KillSwitch: s.KillSwitch, AllowLAN: s.AllowLAN, GOOS: a.goos})
+	sp, err := src.spec(pick.Relay, s, a.goos, a.dry)
+	if err != nil {
+		return err
+	}
+	conf := RenderConf(sp)
 	if !s.KillSwitch {
 		a.ui.Warn("kill switch is off: if the tunnel stops, traffic uses your real IP")
 	}
@@ -355,6 +356,20 @@ func (a *app) connect(s Settings, c Center) error {
 		}
 		a.ui.Text("", "Then the tunnel service would start with persistence: "+s.Persist)
 		return nil
+	}
+	// Pool: record the real connection before any change, as HMACs only, so a
+	// later check can tell the tunnel's exit from the real IP (spec §5.4).
+	var key []byte
+	var realIP, realOrg string
+	if src.pool {
+		info, err := a.chk.Detect(context.Background())
+		if err != nil {
+			return fmt.Errorf("could not record your connection's baseline (needed to verify the exit); nothing was changed: %w", err)
+		}
+		if key, err = a.baselineKey(); err != nil {
+			return err
+		}
+		realIP, realOrg = macOf(key, info.IP), macOf(key, clean(info.Organization))
 	}
 	if err := a.plat.EnsureSecretDir(); err != nil {
 		return err
@@ -377,18 +392,24 @@ func (a *app) connect(s Settings, c Center) error {
 		a.plat.Down(a.tun.Run)
 		SaveState(a.dir, State{})
 		a.ui.Step(StepFail, "Handshake", "no answer from "+pick.Relay.Hostname)
-		a.ui.Text("The tunnel was removed and your normal connection is back.",
-			"Likely causes:",
-			"  · the network blocks the port: georotate start --port 53 (or --port 123)",
-			"  · the Mullvad account has no time left or this key was removed:",
-			"    check the account at mullvad.net, then import a new config")
+		a.ui.Text("The tunnel was removed and your normal connection is back.", "Likely causes:")
+		if src.pool {
+			a.ui.Text("  · the server is busy or down (free servers fill up): try again",
+				"  · the network blocks UDP to this server's port",
+				"  · the config was revoked in your account: download it again")
+		} else {
+			a.ui.Text("  · the network blocks the port: georotate start --port 53 (or --port 123)",
+				"  · the Mullvad account has no time left or this key was removed:",
+				"    check the account at mullvad.net, then import a new config")
+		}
 		return exitError{code: 1}
 	}
 	a.ui.Step(StepOK, "Handshake", fmt.Sprintf("%.1f s", a.now().Sub(t0).Seconds()))
 	now := a.now()
-	st := State{Active: true, Settings: s, Center: c, ConnectedAt: now, RotatedAt: now, Failed: map[string]time.Time{}}
+	st := State{Active: true, Settings: s, Center: c, ConnectedAt: now, RotatedAt: now, Failed: map[string]time.Time{},
+		Provider: provider, RealIPMAC: realIP, RealOrgMAC: realOrg}
 	st.setRelay(pick)
-	mullvad := a.verifyExit(&st)
+	confirmed := a.verifyExit(&st, key)
 	if s.Mode == "auto" {
 		st.NextRotation = now.Add(s.Interval.Duration)
 	}
@@ -399,8 +420,8 @@ func (a *app) connect(s Settings, c Center) error {
 		a.ui.Warn("could not start the background watcher: " + err.Error())
 	}
 	a.ui.Rule()
-	if !mullvad {
-		return notMullvad()
+	if !confirmed {
+		return notConfirmed(provider)
 	}
 	if len(cands) == 1 {
 		a.ui.Warn("only one exit node in this radius: rotation cannot change the IP")
@@ -411,10 +432,14 @@ func (a *app) connect(s Settings, c Center) error {
 	return nil
 }
 
-// notMullvad reports a tunnel whose traffic is not confirmed to leave through
-// Mullvad; the session stays so stop/restore/verify keep working.
-func notMullvad() error {
-	return exitError{1, "traffic is not confirmed to leave through Mullvad. Check with: georotate verify; undo with: georotate restore"}
+// notConfirmed reports a tunnel whose traffic is not confirmed to leave
+// through it; the session stays so stop/restore/verify keep working.
+func notConfirmed(provider string) error {
+	through := "Mullvad"
+	if provider == "pool" {
+		through = "the tunnel"
+	}
+	return exitError{1, "traffic is not confirmed to leave through " + through + ". Check with: georotate verify; undo with: georotate restore"}
 }
 
 func latencyNote(ms int) string {
@@ -434,10 +459,24 @@ func (st *State) setRelay(c Candidate) {
 // sees. Only a confirmed Mullvad exit is stored: anything else may be the
 // user's real IP, which georotate never stores. It returns false only when the
 // check answered and the exit is not Mullvad (an unreachable check is a warning).
-func (a *app) verifyExit(st *State) bool {
+func (a *app) verifyExit(st *State, key []byte) bool {
 	info, err := a.chk.Detect(context.Background())
 	if err != nil {
 		a.ui.Step(StepWarn, "Verified", "could not reach the check service; run georotate verify later")
+		return true
+	}
+	if st.Provider == "pool" {
+		switch {
+		case key == nil:
+			a.ui.Step(StepWarn, "Verified", "cannot compare with the baseline without elevation")
+			return true
+		case macOf(key, info.IP) == st.RealIPMAC:
+			a.ui.Step(StepFail, "Verified", "the exit shows your real IP: traffic is NOT going through the tunnel")
+			return false
+		}
+		st.ExitIP, st.ExitOrg, st.ExitCity, st.ExitCountry, st.VerifiedAt = info.IP, clean(info.Organization), clean(info.City), clean(info.Country), a.now()
+		st.PushExitIP(info.IP)
+		a.ui.Step(StepOK, "Verified", fmt.Sprintf("exit %s · %s, %s · not your real IP", info.IP, st.ExitCity, st.ExitCountry))
 		return true
 	}
 	if !info.MullvadExit {
@@ -559,7 +598,7 @@ func (a *app) rotate(reason string) error {
 			st.setRelay(pick)
 			st.RotatedAt, st.FailStreak, st.Degraded, st.NextRetry = now, 0, "", time.Time{}
 			st.ExitIP, st.VerifiedAt = "", time.Time{} // never show the previous exit as current
-			mullvad := a.verifyExit(&st)
+			confirmed := a.verifyExit(&st, nil)
 			if st.Settings.Mode == "auto" {
 				st.NextRotation = now.Add(st.Settings.Interval.Duration)
 			}
@@ -567,8 +606,8 @@ func (a *app) rotate(reason string) error {
 				return err
 			}
 			a.ui.Rule()
-			if !mullvad {
-				return notMullvad()
+			if !confirmed {
+				return notConfirmed("mullvad")
 			}
 			a.ui.Text("Existing connections (downloads, calls) may have dropped:", "your public IP just changed.")
 			return nil
@@ -1146,6 +1185,9 @@ func configPoolClear(a *app) error {
 		return err
 	}
 	defer release()
+	if st, err := LoadState(a.dir); err == nil && st.Active && st.Provider == "pool" {
+		return usageError{"a pool session is active: run georotate stop first"}
+	}
 	for _, p := range []string{filepath.Join(a.dir, "pool.json"), filepath.Join(a.plat.SecretDir(), "pool-keys.json")} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err

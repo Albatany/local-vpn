@@ -114,7 +114,7 @@ func newTestApp(t *testing.T, elevated bool) (*app, *fakePlatform, func() string
 	n := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n++
-		fmt.Fprintf(w, `{"ip":"185.65.134.%d","city":"Singapore","country":"Singapore","mullvad_exit_ip":true}`, n)
+		fmt.Fprintf(w, `{"ip":"185.65.134.%d","city":"Singapore","country":"Singapore","organization":"Org %d","mullvad_exit_ip":true}`, n, n)
 	}))
 	t.Cleanup(srv.Close)
 
@@ -346,6 +346,81 @@ func TestPoolAutoIntervalFloor(t *testing.T) {
 	}
 	if len(fp.calls) != 0 {
 		t.Errorf("nothing may change: %v", fp.calls)
+	}
+}
+
+func TestStartPoolConnects(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	e := savePoolFixture(t, a)
+	if code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("exit %d: %s", code, out())
+	}
+	conf, _ := os.ReadFile(filepath.Join(a.dir, "secret", TunnelName+".conf"))
+	for _, want := range []string{"PrivateKey = " + protonPriv, "Address = 10.2.0.2/32", "DNS = 10.2.0.1",
+		"PublicKey = " + protonPeer, "Endpoint = 185.132.133.79:51820"} {
+		if !strings.Contains(string(conf), want) {
+			t.Errorf("tunnel config misses %q:\n%s", want, conf)
+		}
+	}
+	st, _ := LoadState(a.dir)
+	if st.Provider != "pool" || st.Relay != e.Name || st.ExitIP != "185.65.134.2" || st.ExitOrg != "Org 2" || st.RealIPMAC == "" || st.RealOrgMAC == "" {
+		t.Errorf("state = provider %q relay %q exit %q org %q mac %q/%q", st.Provider, st.Relay, st.ExitIP, st.ExitOrg, st.RealIPMAC, st.RealOrgMAC)
+	}
+	// Review focus 2: the baseline (the real IP, request 1) is never stored in plain text.
+	if raw, _ := os.ReadFile(filepath.Join(a.dir, "state.json")); strings.Contains(string(raw), `185.65.134.1"`) || strings.Contains(string(raw), `"Org 1"`) {
+		t.Errorf("real IP or ISP stored in plain text:\n%s", raw)
+	}
+}
+
+func TestStartPoolRealIPExitIsNotStored(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ip":"203.0.113.7","city":"Jambi","country":"Indonesia","organization":"Home ISP","mullvad_exit_ip":false}`)
+	}))
+	t.Cleanup(srv.Close)
+	a.chk = Checker{Client: srv.Client(), Base: srv.URL, LeakURL: func(id, d string) string { return srv.URL + "/" + id }}
+	code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a)
+	if o := out(); code != 1 || !strings.Contains(o, "real IP") {
+		t.Errorf("exit %d, want 1 naming the real IP:\n%s", code, o)
+	}
+	st, _ := LoadState(a.dir)
+	if st.ExitIP != "" {
+		t.Errorf("the real IP was stored as the exit: %q", st.ExitIP)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(a.dir, "state.json")); strings.Contains(string(raw), "203.0.113.7") || strings.Contains(string(raw), "Home ISP") {
+		t.Errorf("real IP or ISP stored in plain text:\n%s", raw)
+	}
+}
+
+func TestStartPoolBaselineFailureChangesNothing(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	a.chk = Checker{Client: &http.Client{Timeout: 2 * time.Second}, Base: "http://127.0.0.1:1", LeakURL: func(id, d string) string { return "http://127.0.0.1:1/" + id }}
+	code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a)
+	if o := out(); code == 0 || !strings.Contains(o, "baseline") {
+		t.Errorf("exit %d, want a failure naming the baseline:\n%s", code, o)
+	}
+	if slices.Contains(fp.calls, "Up") {
+		t.Errorf("no change may happen without a baseline: %v", fp.calls)
+	}
+}
+
+func TestPoolSessionGuards(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	savePoolFixture(t, a)
+	if code := run([]string{"start", "--mode", "auto", "--interval", "10m", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
+		t.Fatalf("start: exit %d: %s", code, out())
+	}
+	out()
+	if code := run([]string{"resume", "--interval", "1m"}, a); code != 2 || !strings.Contains(out(), "5m") {
+		t.Errorf("resume --interval 1m on a pool session: exit %d, want 2", code)
+	}
+	if code := run([]string{"config", "pool", "clear"}, a); code == 0 {
+		t.Error("clearing the pool during a pool session must be refused")
+	}
+	if es, _ := LoadPool(a.dir); len(es) == 0 {
+		t.Error("the pool was cleared during a session")
 	}
 }
 

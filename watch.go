@@ -217,6 +217,11 @@ func cmdResume(a *app, args []string) error {
 			return usageError{err.Error()}
 		}
 		st.Settings.Interval = Duration{d}
+		if st.Provider == "pool" {
+			if err := poolIntervalErr(st.Settings); err != nil {
+				return usageError{err.Error()}
+			}
+		}
 	}
 	release, err := a.begin()
 	if err != nil {

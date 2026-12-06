@@ -151,6 +151,12 @@ type State struct {
 	Degraded     string               `json:"degraded"`
 	IPv6         string               `json:"ipv6"` // last verify: pass | leak | blocked
 	DNS          string               `json:"dns"`  // last verify: pass | leak | error
+	// Pool sessions only. The real IP and ISP are never stored in plain text:
+	// only HMAC-SHA256 with secret/baseline.key (administrator only).
+	Provider   string `json:"provider,omitempty"` // mullvad | pool
+	RealIPMAC  string `json:"real_ip_mac,omitempty"`
+	RealOrgMAC string `json:"real_org_mac,omitempty"`
+	ExitOrg    string `json:"exit_org,omitempty"`
 }
 
 // PushExitIP records an exit IP, keeping the last 3 for selection.
