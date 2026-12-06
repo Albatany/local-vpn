@@ -713,6 +713,17 @@ func TestPoolWorksWithoutMullvadAPI(t *testing.T) {
 	}
 }
 
+// Found on the real Debian laptop: a fresh install's doctor only pointed to a
+// paid Mullvad config. It names the free Proton route too.
+func TestDoctorFreshInstallSuggestsProton(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	os.Remove(filepath.Join(a.dir, "secret", "identity.conf"))
+	run([]string{"doctor"}, a)
+	if o := out(); !strings.Contains(o, "Proton VPN Free") {
+		t.Errorf("doctor on a fresh install must mention the free Proton route:\n%s", o)
+	}
+}
+
 func TestStartNoNodesInRadius(t *testing.T) {
 	a, fp, out := newTestApp(t, true)
 	if code := run([]string{"start", "--center", "-1.61,103.61", "--radius", "50"}, a); code != 3 {

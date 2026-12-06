@@ -115,6 +115,9 @@ func linuxSweep(run Runner) ([]string, error) {
 			removed = append(removed, "network interface "+TunnelName)
 		}
 	}
+	if !running {
+		removed = append(removed, sweepPolicyRules(run)...)
+	}
 	return removed, nil
 }
 

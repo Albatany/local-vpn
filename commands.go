@@ -1602,7 +1602,7 @@ func cmdDoctor(a *app, args []string) error {
 	}
 	if a.providerFor(cfg.Defaults) != "pool" {
 		checks = append(checks, Check{Name: "Mullvad config", OK: statErr == nil, Detail: idDetail,
-			Fix: "download a WireGuard config from your Mullvad account, then: georotate config import <file.conf>"})
+			Fix: "free: download WireGuard configs from your Proton VPN Free account (or a Mullvad config), then: georotate config import <file|folder>"})
 	}
 	if l, err := readRelayCache(filepath.Join(a.dir, "relays.json")); err == nil && a.providerFor(cfg.Defaults) != "pool" {
 		age := time.Since(l.Fetched)

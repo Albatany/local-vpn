@@ -117,7 +117,7 @@ Why not other free sources?
    `SHA256SUMS`.
 2. Verify the checksum:
    ```powershell
-   Get-FileHash .\georotate_0.1.0_windows_amd64.exe -Algorithm SHA256   # compare with SHA256SUMS
+   Get-FileHash .\georotate_0.1.1_windows_amd64.exe -Algorithm SHA256   # compare with SHA256SUMS
    ```
    ```bash
    sha256sum -c SHA256SUMS --ignore-missing
@@ -126,7 +126,7 @@ Why not other free sources?
    watcher re-runs this binary, so a user-writable location would be a
    privilege-escalation risk.
    - **Windows:** `C:\Program Files\georotate\georotate.exe` (add the folder to `PATH`)
-   - **Debian:** `sudo install -m 0755 georotate_0.1.0_linux_amd64 /usr/local/bin/georotate`
+   - **Debian:** `sudo install -m 0755 georotate_0.1.1_linux_amd64 /usr/local/bin/georotate`
 4. Run `georotate doctor` to check the requirements.
 
 ### Debian quick start (Proton VPN Free)
@@ -137,10 +137,10 @@ sudo apt install wireguard-tools iptables openresolv curl
 
 # 2. Download, verify, install (use linux_arm64 on ARM laptops)
 cd ~/Downloads
-curl -fLO https://github.com/Albatany/local-vpn/releases/download/v0.1.0/georotate_0.1.0_linux_amd64
-curl -fLO https://github.com/Albatany/local-vpn/releases/download/v0.1.0/SHA256SUMS
+curl -fLO https://github.com/Albatany/local-vpn/releases/download/v0.1.1/georotate_0.1.1_linux_amd64
+curl -fLO https://github.com/Albatany/local-vpn/releases/download/v0.1.1/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
-sudo install -m 0755 georotate_0.1.0_linux_amd64 /usr/local/bin/georotate
+sudo install -m 0755 georotate_0.1.1_linux_amd64 /usr/local/bin/georotate
 
 # 3. Check, import your Proton configs (a folder of .conf files), connect
 sudo georotate doctor
@@ -374,10 +374,10 @@ There is no telemetry.
   but existing connections break when the IP changes.
 - Linux kill switch covers traffic from this machine (iptables `OUTPUT`).
   Containers or VMs that route through the host (`FORWARD`) are not covered.
-- **Tested for real on Windows with Proton VPN Free**: IP change, rotation
-  between servers, auto mode, kill switch and leak checks. **Not yet tested**
-  through a paid Mullvad account or on a real Debian network (CI on Linux
-  passes). See [docs/testing.md](docs/testing.md) for exactly what has and
+- **Tested for real with Proton VPN Free** on Windows 11 (Ethernet) and
+  Debian 13 (Wi-Fi): IP change, rotation between servers, kill switch and
+  leak checks; auto mode on Windows. **Not yet tested** through a paid Mullvad
+  account, on public Wi-Fi/hotspots, or across a reboot. See [docs/testing.md](docs/testing.md) for exactly what has and
   has not been tested.
 
 ### Proton VPN Free (pool) specifics

@@ -9,7 +9,7 @@ assumed: if a test was not run, it is listed under **not yet possible**.
 - **Failed**: run and did not pass.
 - **Not yet possible**: blocked by missing infrastructure. The reason is given.
 
-Last updated: 2026-12-06 · version 0.1.0-dev · environment: Windows 11
+Last updated: 2026-12-06 · version 0.1.1 · environments: Windows 11
 (amd64, Ethernet), WireGuard for Windows 1.1.1 (wg.exe 1.0.20260223),
 Go 1.27.3 (windows/386 toolchain).
 
@@ -120,7 +120,37 @@ three attempts (new requests failed for ~2–3 s); retries are now five
 watcher notices a tunnel removed from outside only at its next scheduled
 rotation (up to one interval); `status` reports the ended session meanwhile.
 
-## Simulated (automated, `go test ./...`: 89 pass, 0 fail, 3 opt-in tests skipped)
+## Real (Debian 13, Wi-Fi, Proton VPN Free)
+
+The maintainer's laptop: Debian 13 (trixie), kernel 6.12, amd64, **Wi-Fi**
+(`wlo1`), NetworkManager. Driven over SSH with a dedicated key. The test
+ran as a detached `systemd-run` unit (the kill switch drops LAN traffic,
+SSH included), with a local rollback timer (8 min; disarmed at the end).
+georotate was installed exactly as the README says, from the v0.1.0 release
+(checksum OK). Dependencies were installed with
+`apt install wireguard-tools iptables openresolv` (iptables 1.8.11, nf_tables
+backend; wireguard-tools 1.0.20210914).
+
+| Test | Result |
+|---|---|
+| `doctor`, `config import --dry-run`, `config import` (4 real Proton configs) | Pass |
+| `nodes --center Jambi --radius 1000` as root (raw ICMP) | Pass. SG-FREE#3 34 ms, SG-FREE#24 28 ms |
+| `start --mode manual --center Jambi --radius 500` | **Pass: the IP changed.** Handshake 1.0 s; exit verified as not the real IP |
+| Linux kill switch while connected | Rules present (1 iptables, 1 ip6tables); `resolv.conf` → `nameserver 10.2.0.1` (openresolv) |
+| `verify` | Pass (IPv4 = exit; IPv6 blocked; DNS organization = exit's) |
+| Two rotations | **Pass.** Handshake 0.3 s; exit verified at once; 1 peer after each |
+| Leak probe during rotation (public IP every 500 ms vs the real IP in memory) | **Pass. 0 of 17, then 0 of 18 samples showed the real IP** |
+| Kill switch, peer removed | **Pass. 0 of 11 connections got out; DNS blocked** |
+| `stop`, `restore`, `status` (shows `Wi-Fi (wlo1)`) | Pass; 0 temporary key files left |
+| Network before/after (default routes, resolv.conf, iptables/ip6tables OUTPUT, ip rules, interface) | First run: **differed** (see Failed). After the fix: **identical** |
+
+Findings fixed (tests watched failing first): leftover wg-quick policy rules
+(`TestSweepPolicyRulesRemovesOnlyDeadRules`; proven on the laptop: v0.1.0
+`restore` said "none found", the fixed build removed 4 rules), and `doctor`
+on a fresh install now names the free Proton route
+(`TestDoctorFreshInstallSuggestsProton`).
+
+## Simulated (automated, `go test ./...`: 93 pass, 0 fail, 3 opt-in tests skipped)
 
 | Area | Tests |
 |---|---|
@@ -156,6 +186,7 @@ above).
 |---|---|---|
 | First elevated run of `TestRealWindowsInertTunnel` | `secureDir` panicked: `windows.ACLFromEntries(nil, nil)` dereferences the NULL ACL that `SetEntriesInAcl` returns for zero entries. Every elevated command (`start`, `rotate`, `stop`, `restore`) would have crashed on Windows. No network change had happened yet | Fixed: the empty DACL now comes from SDDL `D:` (never nil). Regression test `TestInheritOnlyDACLResetsToInheritedACEs` watched failing, then passing; the real test then passed |
 | First Proton kill-switch probe: endpoint repointed to 192.0.2.1 | 23 of 23 connections succeeded. **Invalid test, not a leak**: WireGuard roaming restores a peer's endpoint from the next authenticated packet. On the rerun the endpoint read back as the real server 140 ms after the change, and the probe again succeeded through the tunnel | Replaced by removing the peer: 0 of 11 got out (see above) |
+| First Debian run: network before/after | wg-quick policy rules (`suppress_prefixlength 0`, `not fwmark 0xca6c lookup 51820`, IPv4 and IPv6) remained after `stop`/`restore`: wg-quick deletes them only while a peer with a /0 route exists, and the kill-switch test had removed the peer. Harmless (their table was empty; DNS and internet worked), but `restore` said "none found" | Fixed: `restore` removes rules whose routing table is empty, never a live tunnel's. Rerun: identical |
 | First Proton `start`: exit check | "could not reach the check service" right after the handshake; no exit recorded, so `verify` said unverified | Fixed: retry + elevated adoption (see above); the rerun verified the exit at connect |
 
 ## Not yet possible
@@ -165,8 +196,7 @@ above).
 | Everything through Mullvad (IP change, Mullvad pre-handshake rotation, H2/H3) | The Mullvad account has no paid time; the maintainer will not pay |
 | Session across a reboot (`--persist reboot`), watcher after a reboot | Not run: rebooting the development machine was out of scope |
 | IPv6 leak test with a real IPv6 path | The dev network has no IPv6 egress, so only the "blocked" state can be observed here |
-| Debian real-network test | No Debian host, WSL or Docker on the dev machine. Covered by CI unit tests only |
-| Wi-Fi, public Wi-Fi, hotspot, network switching | Dev machine is on Ethernet |
+| Public Wi-Fi with a captive portal, phone hotspot, switching networks while connected | Not run yet (home Ethernet and home Wi-Fi passed) |
 
 ## Manual checklist: Windows real test
 
