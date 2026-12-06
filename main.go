@@ -109,7 +109,7 @@ func run(args []string, a *app) int {
 
 func printHelp(w io.Writer) {
 	fmt.Fprint(w, `
-  georotate - geographic IP rotation over Mullvad WireGuard
+  georotate - geographic IP rotation over WireGuard (Proton VPN Free or Mullvad)
 
   Usage: georotate <command> [flags]
 
