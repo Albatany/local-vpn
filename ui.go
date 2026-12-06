@@ -20,6 +20,7 @@ type UI struct {
 	in    *bufio.Reader
 	color bool // ANSI colors on state words, dim labels
 	fancy bool // Unicode markers; false falls back to ASCII
+	eof   bool // input is exhausted (interactive mode must stop)
 }
 
 func NewUI(out *os.File, in io.Reader) *UI {
@@ -143,6 +144,7 @@ func (u *UI) readLine() (string, bool) {
 	}
 	s, err := u.in.ReadString('\n')
 	if err != nil && s == "" {
+		u.eof = true
 		return "", false
 	}
 	return strings.TrimSpace(s), true

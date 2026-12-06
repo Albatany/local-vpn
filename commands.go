@@ -213,12 +213,23 @@ func cmdStart(a *app, args []string) error {
 		s.Interval = Duration{5 * time.Minute}
 	}
 	if s.Mode == "custom" {
-		return usageError{"custom mode is interactive: run georotate without arguments in a terminal"}
+		if !a.tty {
+			return usageError{"custom mode is interactive: run it in a terminal, or pass each option as a flag"}
+		}
+		base := s
+		base.Mode = cfg.Defaults.Mode
+		if s, err = wizard(a.ui, base, a.goos, true); err != nil {
+			return err
+		}
 	}
 	if err := s.Validate(a.goos); err != nil {
 		return usageError{err.Error()}
 	}
+	return a.startWith(s, cfg)
+}
 
+// startWith connects with already-validated settings (CLI flags or the wizard).
+func (a *app) startWith(s Settings, cfg Config) error {
 	release, err := a.begin()
 	if err != nil {
 		return err

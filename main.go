@@ -60,6 +60,9 @@ func (e exitError) Error() string { return e.msg }
 
 func run(args []string, a *app) int {
 	if len(args) == 0 {
+		if a.tty {
+			return interactive(a)
+		}
 		printHelp(a.ui.out)
 		return 0
 	}
