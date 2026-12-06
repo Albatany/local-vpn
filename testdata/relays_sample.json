@@ -1,0 +1,21 @@
+{
+  "locations": {
+    "sg-sin": {"country": "Singapore", "city": "Singapore", "latitude": 1.293056, "longitude": 103.855833},
+    "id-jpu": {"country": "Indonesia", "city": "Jakarta", "latitude": -6.2, "longitude": 106.8},
+    "my-kul": {"country": "Malaysia", "city": "Kuala Lumpur", "latitude": 3.139, "longitude": 101.687}
+  },
+  "openvpn": {"relays": [], "ports": []},
+  "wireguard": {
+    "relays": [
+      {"hostname": "sg-sin-wg-001", "location": "sg-sin", "active": true, "owned": false, "provider": "Test", "ipv4_addr_in": "138.199.60.2", "ipv6_addr_in": "2a02:6ea0:d13f::f001", "public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "weight": 100},
+      {"hostname": "sg-sin-wg-002", "location": "sg-sin", "active": true, "owned": false, "provider": "Test", "ipv4_addr_in": "138.199.60.15", "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=", "weight": 100},
+      {"hostname": "id-jpu-wg-001", "location": "id-jpu", "active": true, "owned": false, "provider": "Test", "ipv4_addr_in": "185.248.13.2", "public_key": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=", "weight": 100},
+      {"hostname": "my-kul-wg-001", "location": "my-kul", "active": false, "owned": false, "provider": "Test", "ipv4_addr_in": "103.42.56.2", "public_key": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=", "weight": 100},
+      {"hostname": "bad-key-wg-001", "location": "sg-sin", "active": true, "ipv4_addr_in": "138.199.60.99", "public_key": "short"},
+      {"hostname": "evil\n[Peer]", "location": "sg-sin", "active": true, "ipv4_addr_in": "138.199.60.98", "public_key": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="}
+    ],
+    "port_ranges": [[53, 53], [123, 123], [4000, 33433], [33565, 51820], [52001, 60000]],
+    "ipv4_gateway": "10.64.0.1",
+    "ipv6_gateway": "fc00:bbbb:bbbb:bb01::1"
+  }
+}

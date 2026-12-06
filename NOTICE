@@ -1,0 +1,9 @@
+georotate
+Copyright (c) 2026 Albatany
+
+This product embeds geographic data derived from GeoNames
+(https://www.geonames.org/), file "cities15000", retrieved 2026-12-06,
+licensed under the Creative Commons Attribution 4.0 License
+(https://creativecommons.org/licenses/by/4.0/).
+The data was reduced to name, ASCII name, country code, latitude,
+longitude and population (see tools/gencities).

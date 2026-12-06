@@ -1,0 +1,345 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakePlatform struct {
+	mu        sync.Mutex
+	calls     []string
+	elevated  bool
+	running   bool
+	hs        map[string]int64
+	lastAdded string
+	dir       string
+	upErr     error // simulate a failing tunnel start (e.g. a PostUp error)
+	downErr   error // simulate a stuck tunnel service
+}
+
+func (f *fakePlatform) record(c string) { f.mu.Lock(); f.calls = append(f.calls, c); f.mu.Unlock() }
+
+var peerKeyRe = regexp.MustCompile(`(?m)^PublicKey = (\S+)$`)
+
+func (f *fakePlatform) platform() Platform {
+	conf := filepath.Join(f.dir, "secret", TunnelName+".conf")
+	return Platform{
+		Up: func(run Runner, path, persist string) error {
+			f.record("Up")
+			if f.upErr != nil {
+				return f.upErr
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if m := peerKeyRe.FindSubmatch(data); m != nil {
+				f.hs[string(m[1])] = time.Now().Unix() + 1
+			}
+			f.running = true
+			return nil
+		},
+		Down: func(Runner) error {
+			f.record("Down")
+			if f.downErr != nil {
+				return f.downErr
+			}
+			f.running = false
+			return nil
+		},
+		State:           func() (bool, bool, error) { return f.running, f.running, nil },
+		Elevated:        func() bool { return f.elevated },
+		Spawn:           func(...string) error { f.record("Spawn"); return nil },
+		Uplink:          func() (string, string) { return "Ethernet 2", "Ethernet" },
+		Sweep:           func(Runner) ([]string, error) { f.record("Sweep"); return nil, nil },
+		WGPath:          func() string { return "wg" },
+		ConfPath:        func() string { return conf },
+		SecretDir:       func() string { return filepath.Join(f.dir, "secret") },
+		EnsureSecretDir: func() error { return os.MkdirAll(filepath.Join(f.dir, "secret"), 0o700) },
+		EnsureDataDir:   func() error { return os.MkdirAll(f.dir, 0o755) },
+		Doctor:          func() []Check { return nil },
+	}
+}
+
+// fakeWG answers `wg show … latest-handshakes` from the platform's handshake table.
+func (f *fakePlatform) wg(name string, args ...string) (string, error) {
+	joined := strings.Join(args, " ")
+	if joined == "show georotate latest-handshakes" {
+		var b strings.Builder
+		for k, v := range f.hs {
+			fmt.Fprintf(&b, "%s\t%d\n", k, v)
+		}
+		return b.String(), nil
+	}
+	if len(args) > 5 && args[0] == "set" && args[4] == "endpoint" {
+		f.lastAdded = args[3]
+	}
+	return "", nil
+}
+
+func newTestApp(t *testing.T, elevated bool) (*app, *fakePlatform, func() string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("GEOROTATE_DIR", dir)
+	f, err := os.Open("testdata/relays_sample.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := ParseRelays(f)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Fetched = time.Now()
+	data, _ := json.Marshal(l)
+	os.WriteFile(filepath.Join(dir, "relays.json"), data, 0o644)
+	os.MkdirAll(filepath.Join(dir, "secret"), 0o700)
+	os.WriteFile(filepath.Join(dir, "secret", "identity.conf"), []byte(RenderIdentity(Identity{PrivateKey: privKey, Address: "10.66.1.2/32"})), 0o600)
+
+	fp := &fakePlatform{elevated: elevated, hs: map[string]int64{}, dir: dir}
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		fmt.Fprintf(w, `{"ip":"185.65.134.%d","city":"Singapore","country":"Singapore","mullvad_exit_ip":true}`, n)
+	}))
+	t.Cleanup(srv.Close)
+
+	var buf bytes.Buffer
+	a := &app{
+		ui: newTestUI(&buf, ""), dir: dir, plat: fp.platform(), goos: "linux",
+		chk:  Checker{Client: srv.Client(), Base: srv.URL, LeakURL: func(id, d string) string { return srv.URL + "/" + id }},
+		http: srv.Client(), now: time.Now,
+		ping: func(string) (int, error) { return 20, nil },
+	}
+	a.tun = &Tunnel{Run: fp.wg, WG: "wg", Now: time.Now, Sleep: func(time.Duration) {}, HandshakeTimeout: time.Second,
+		Trigger: func(string) error { fp.hs[fp.lastAdded] = time.Now().Unix() + 1; return nil }}
+	out := func() string { s := buf.String(); buf.Reset(); return s }
+	return a, fp, out
+}
+
+func TestStartValidationBeforeElevation(t *testing.T) {
+	a, fp, out := newTestApp(t, false) // not elevated
+	for _, args := range [][]string{{"start", "--radius", "-5"}, {"start", "--radius", "1.000"}, {"start", "--mode", "auto", "--interval", "10s"}, {"start", "--mode", "turbo"}} {
+		if code := run(args, a); code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+	}
+	out()
+	if code := run([]string{"start"}, a); code != 1 || !strings.Contains(out(), "elevated") {
+		t.Errorf("unelevated start: %d", code)
+	}
+	if len(fp.calls) != 0 {
+		t.Errorf("platform touched without elevation: %v", fp.calls)
+	}
+}
+
+func TestStartNoNodesInRadius(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	if code := run([]string{"start", "--center", "-1.61,103.61", "--radius", "50"}, a); code != 3 {
+		t.Fatalf("exit %d: %s", code, out())
+	}
+	if o := out(); !strings.Contains(o, "Singapore") || !strings.Contains(o, "324 km") || len(fp.calls) != 0 {
+		t.Errorf("must name nearest relay, change nothing: %q %v", o, fp.calls)
+	}
+}
+
+func TestStartRotateStopLifecycle(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	if code := run([]string{"start", "--center", "-1.61,103.61", "--radius", "500"}, a); code != 0 {
+		t.Fatalf("start: %d %s", code, out())
+	}
+	st, _ := LoadState(a.dir)
+	if !st.Active || st.Center.Source != "coords" || st.ExitIP == "" {
+		t.Fatalf("%+v", st)
+	}
+	out()
+	if code := run([]string{"start"}, a); code != 0 || !strings.Contains(out(), "already connected") {
+		t.Error("second start must be a no-op")
+	}
+	first := st.Relay
+	if code := run([]string{"rotate"}, a); code != 0 {
+		t.Fatalf("rotate: %s", out())
+	}
+	if st2, _ := LoadState(a.dir); st2.Relay == first || st2.Center != st.Center || st2.ExitIP == st.ExitIP {
+		t.Errorf("rotate must change relay and exit IP and keep center: %s -> %s", first, st2.Relay)
+	}
+	if code := run([]string{"stop"}, a); code != 0 {
+		t.Fatal("stop")
+	}
+	out()
+	if code := run([]string{"stop"}, a); code != 0 || !strings.Contains(out(), "not connected") {
+		t.Error("second stop must be a no-op")
+	}
+	if code := run([]string{"rotate"}, a); code != 1 {
+		t.Error("rotate without session must exit 1")
+	}
+	if !slices.Contains(fp.calls, "Up") || !slices.Contains(fp.calls, "Down") {
+		t.Errorf("calls %v", fp.calls)
+	}
+}
+
+func TestCenterAutoRefusedWhileConnected(t *testing.T) {
+	a, fp, _ := newTestApp(t, true)
+	fp.running = true
+	_, err := a.resolveCenter("auto", State{Active: true}, &Config{})
+	if err == nil || !strings.Contains(err.Error(), "while connected") {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestRestoreWithCorruptState(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	os.WriteFile(filepath.Join(a.dir, "state.json"), []byte("{bad"), 0o644)
+	if code := run([]string{"restore"}, a); code != 0 {
+		t.Fatalf("restore: %s", out())
+	}
+	if !slices.Contains(fp.calls, "Down") || !slices.Contains(fp.calls, "Sweep") {
+		t.Errorf("calls %v", fp.calls)
+	}
+	if _, err := LoadState(a.dir); err != nil {
+		t.Errorf("restore must leave a readable state: %v", err)
+	}
+}
+
+func TestDryRunChangesNothing(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	if code := run([]string{"start", "--dry-run", "--center", "-1.61,103.61"}, a); code != 0 {
+		t.Fatal(out())
+	}
+	if o := out(); len(fp.calls) != 0 || strings.Contains(o, privKey) || !strings.Contains(o, "(redacted)") {
+		t.Errorf("dry-run leaked or acted: %v\n%s", fp.calls, o)
+	}
+	if st, _ := LoadState(a.dir); st.Active {
+		t.Error("dry-run saved state")
+	}
+}
+
+func TestStatusShowsSession(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	run([]string{"start", "--center", "-1.61,103.61"}, a)
+	out()
+	if code := run([]string{"status"}, a); code != 0 {
+		t.Fatal(out())
+	}
+	o := out()
+	for _, want := range []string{"Connected", "Session", "Ethernet", "185.65.134.", "Singapore", "500 km", "324 km", "Kill switch", "until"} {
+		if !strings.Contains(o, want) {
+			t.Errorf("status missing %q:\n%s", want, o)
+		}
+	}
+}
+
+func TestNetworkLabel(t *testing.T) {
+	cases := map[[2]string]string{
+		{"Ethernet", "Ethernet"}: "Ethernet",
+		{"Wi-Fi 2", "Wi-Fi"}:     "Wi-Fi (Wi-Fi 2)",
+		{"", "None"}:             "None",
+	}
+	for in, want := range cases {
+		if got := networkLabel(in[0], in[1]); got != want {
+			t.Errorf("networkLabel(%q, %q) = %q, want %q", in[0], in[1], got, want)
+		}
+	}
+}
+
+// Review I2: a non-Mullvad exit is never stored (it is likely the real IP)
+// and never reported as an active, protected connection.
+func TestStartNonMullvadExitIsNotStored(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	a.chk = checkerOn(checkServer(t, map[string]string{"/json": `{"ip":"203.0.113.77","city":"Jambi","country":"Indonesia","mullvad_exit_ip":false}`}))
+	code := run([]string{"start", "--center", "-1.61,103.61"}, a)
+	o := out()
+	if code == 0 || strings.Contains(o, "Connection active") {
+		t.Errorf("non-Mullvad exit reported as success (exit %d):\n%s", code, o)
+	}
+	st, _ := LoadState(a.dir)
+	if st.ExitIP == "203.0.113.77" || slices.Contains(st.RecentIPs, "203.0.113.77") {
+		t.Errorf("possible real IP stored: %+v", st)
+	}
+}
+
+// Review I3: a DNS test that could not run is not "all checks passed", and a
+// failed IPv4 check does not refresh the verified exit.
+func TestVerifyFailuresAreNotPasses(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.running = true
+	t0 := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	SaveState(a.dir, State{Active: true, Relay: "sg-sin-wg-001", ExitIP: "185.65.134.1", VerifiedAt: t0, Settings: DefaultSettings()})
+	a.chk = checkerOn(checkServer(t, map[string]string{
+		"/config":  `{"dns_leak_domain":"x","ipv4_url":"SRV/v4","ipv6_url":"SRV/v6"}`,
+		"/v4/json": `{"ip":"185.65.134.9","mullvad_exit_ip":true}`,
+	}))
+	if code := run([]string{"verify"}, a); code != 1 || strings.Contains(out(), "All checks passed") {
+		t.Errorf("DNS error treated as pass (exit %d)", code)
+	}
+	a.chk = checkerOn(checkServer(t, map[string]string{
+		"/config":  `{"dns_leak_domain":"x","ipv4_url":"SRV/v4","ipv6_url":"SRV/v6"}`,
+		"/v4/json": `{"ip":"203.0.113.77","mullvad_exit_ip":false}`,
+		"/dns/":    `[{"ip":"10.64.0.1","mullvad_dns":true}]`,
+	}))
+	SaveState(a.dir, State{Active: true, Relay: "sg-sin-wg-001", ExitIP: "185.65.134.1", VerifiedAt: t0, Settings: DefaultSettings()})
+	run([]string{"verify"}, a)
+	if st, _ := LoadState(a.dir); !st.VerifiedAt.Equal(t0) || st.ExitIP != "185.65.134.1" {
+		t.Errorf("failed check refreshed the verified exit: %v %s", st.VerifiedAt, st.ExitIP)
+	}
+}
+
+// Review I4: restore must not claim success when the tunnel could not be removed.
+func TestRestoreIncompleteOnFailure(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.running, fp.downErr = true, errors.New("service stuck")
+	code := run([]string{"restore"}, a)
+	o := out()
+	if code != 1 || !strings.Contains(o, "incomplete") || !strings.Contains(o, "wg-quick down") || strings.Contains(o, "Network restored") {
+		t.Errorf("exit %d:\n%s", code, o)
+	}
+}
+
+// Review I10: a failed tunnel start sweeps leftovers (a PostUp REJECT rule).
+func TestFailedStartSweepsLeftovers(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.upErr = errors.New("ip6tables: PostUp failed")
+	code := run([]string{"start", "--center", "-1.61,103.61"}, a)
+	if code != 1 || !slices.Contains(fp.calls, "Sweep") || !strings.Contains(out(), "georotate restore") {
+		t.Errorf("exit %d, calls %v", code, fp.calls)
+	}
+}
+
+// Review M1 (spec §5.4.6): warn when only one exit node is in the radius.
+func TestStartWarnsSingleNode(t *testing.T) {
+	a, _, out := newTestApp(t, true)
+	if code := run([]string{"start", "--mode", "auto", "--interval", "5m", "--center", "-6.2,106.8", "--radius", "10"}, a); code != 0 {
+		t.Fatal(out())
+	}
+	if o := out(); !strings.Contains(o, "only one exit node") || strings.Contains(o, "changes every") {
+		t.Errorf("single node not explained:\n%s", o)
+	}
+}
+
+// Review M3: after a reboot the session record is stale; commands say so.
+func TestStaleSessionAfterReboot(t *testing.T) {
+	a, fp, out := newTestApp(t, true)
+	fp.running = false
+	SaveState(a.dir, State{Active: true, Relay: "sg-sin-wg-001", RelayKey: sgKey, Center: Center{Point: Point{-1.61, 103.61}},
+		Settings: Settings{Mode: "auto", RadiusKM: 500, Interval: Duration{5 * time.Minute}, Prefer: "random", Port: 51820, KillSwitch: true, Persist: "session"}})
+	if code := run([]string{"rotate"}, a); code != 1 || !strings.Contains(out(), "session ended") {
+		t.Errorf("rotate on a stale session: exit %d", code)
+	}
+	SaveState(a.dir, State{Active: true, Settings: Settings{Mode: "auto", Interval: Duration{5 * time.Minute}}})
+	run([]string{"resume"}, a)
+	if o := out(); !strings.Contains(o, "session ended") || slices.Contains(fp.calls, "Spawn") {
+		t.Errorf("resume on a stale session:\n%s %v", o, fp.calls)
+	}
+}
