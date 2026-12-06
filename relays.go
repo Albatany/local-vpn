@@ -33,6 +33,7 @@ type Relay struct {
 	IPv4      string `json:"ipv4"`
 	Point     Point  `json:"point"`
 	Active    bool   `json:"active"`
+	Port      int    `json:"port,omitempty"` // pool entries; 0 = the port setting (Mullvad)
 }
 
 // RelayList is the validated relay list; it is also the on-disk cache format.
