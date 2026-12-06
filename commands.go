@@ -462,8 +462,8 @@ func (st *State) setRelay(c Candidate) {
 // check answered and the exit is not Mullvad (an unreachable check is a warning).
 func (a *app) verifyExit(st *State, key []byte) bool {
 	info, err := a.chk.Detect(context.Background())
-	for try := 1; err != nil && try < 3; try++ {
-		a.tun.Sleep(time.Second) // the first request through a new tunnel can fail (seen on Proton)
+	for try := 1; err != nil && try < 5; try++ {
+		a.tun.Sleep(time.Second) // new requests can fail for ~2-3 s after a switch (seen on Proton)
 		info, err = a.chk.Detect(context.Background())
 	}
 	if err != nil {

@@ -560,7 +560,9 @@ func TestStartPoolRetriesExitCheck(t *testing.T) {
 	n := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n++
-		if n == 2 { // the first request through the new tunnel
+		// The real rotation showed new requests failing for ~2-3 s after a
+		// switch: requests 2-4 (the first three through the new tunnel) fail.
+		if n >= 2 && n <= 4 {
 			w.WriteHeader(502)
 			return
 		}
@@ -575,7 +577,7 @@ func TestStartPoolRetriesExitCheck(t *testing.T) {
 	if code := run([]string{"start", "--center", "Rotterdam", "--radius", "100"}, a); code != 0 {
 		t.Fatalf("exit %d: %s", code, out())
 	}
-	if st, _ := LoadState(a.dir); st.ExitIP != "185.132.133.103" || st.ExitOrg != "WorldStream B.V." {
+	if st, _ := LoadState(a.dir); st.ExitIP != "185.132.133.105" || st.ExitOrg != "WorldStream B.V." {
 		t.Errorf("exit = %q (%q), want the retried check's answer", st.ExitIP, st.ExitOrg)
 	}
 }
