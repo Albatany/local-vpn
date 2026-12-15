@@ -1,4 +1,5 @@
-# georotate
+# <div align="center"> <img width="420" height="120" alt="georotate-logo" src="https://github.com/user-attachments/assets/3fe0560c-43f2-48b3-af30-ba72bd30dc44" /> </div>
+
 
 [![CI](https://github.com/Albatany/local-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/Albatany/local-vpn/actions/workflows/ci.yml)
 
